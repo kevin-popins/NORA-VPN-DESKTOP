@@ -490,14 +490,16 @@ internal sealed class NoraCoreLogLimiter
 
 internal static partial class NoraDiagnosticRedactor
 {
+    private static readonly Regex KrotKey = new(@"(?i)\bnora1\.[a-z0-9_-]+={0,2}", RegexOptions.Compiled | RegexOptions.CultureInvariant);
     private static readonly Regex VlessLink = new(@"(?i)\bvless://\S+", RegexOptions.Compiled | RegexOptions.CultureInvariant);
     private static readonly Regex Uuid = new(@"(?i)\b[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\b", RegexOptions.Compiled | RegexOptions.CultureInvariant);
-    private static readonly Regex SecretField = new(@"(?i)\b(password|token|private[_-]?key|short[_-]?id|premium[_-]?code|uuid)\s*[:=]\s*[^\s;]+", RegexOptions.Compiled | RegexOptions.CultureInvariant);
+    private static readonly Regex SecretField = new(@"(?i)\b(password|token|private[_-]?key|credential[_-]?key|resume[_-]?ticket|short[_-]?id|premium[_-]?code|uuid)\s*[:=]\s*[^\s;]+", RegexOptions.Compiled | RegexOptions.CultureInvariant);
     private static readonly Regex UserPath = new(@"(?i)C:\\Users\\[^\\\s]+", RegexOptions.Compiled | RegexOptions.CultureInvariant);
 
     public static string Sanitize(string value)
     {
         var safe = VlessLink.Replace(value ?? "", "<redacted-vless-link>");
+        safe = KrotKey.Replace(safe, "<redacted-krot-key>");
         safe = Uuid.Replace(safe, "<redacted-id>");
         safe = SecretField.Replace(safe, match => match.Groups[1].Value + "=<redacted>");
         safe = UserPath.Replace(safe, "%USERPROFILE%");

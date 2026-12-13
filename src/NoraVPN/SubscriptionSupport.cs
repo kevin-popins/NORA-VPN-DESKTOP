@@ -82,6 +82,8 @@ internal sealed class NoraSubscriptionServer
     public int RuleCount { get; set; }
     public string RawConfigJson { get; set; } = "";
     public string SourceLink { get; set; } = "";
+    [System.Text.Json.Serialization.JsonIgnore(Condition = System.Text.Json.Serialization.JsonIgnoreCondition.WhenWritingNull)]
+    public NoraKrotSubscription? Krot { get; set; }
     public string LocalPath { get; set; } = "";
     public bool IsTechnical { get; set; }
     public bool IsRetained { get; set; }
@@ -145,6 +147,9 @@ internal static class NoraSubscriptionStore
     private sealed record CurrentRows(long Generation, HashSet<string> UsableIds);
     private static readonly System.Collections.Concurrent.ConcurrentDictionary<string, CurrentRows> CurrentRowSets = new(StringComparer.Ordinal);
 
+    private static string DialIdentity(NoraSubscriptionServer server)
+        => server.Krot is null ? server.Id : server.Id + ":" + server.Krot.Revision;
+
     private static string CurrentRowsKey(string subscriptionId, NoraSubscriptionMetadataState state)
         => NoraAppState.DataRoot + "\0" + subscriptionId + "\0" + state.ScopeId + "\0" + state.SourceBinding;
 
@@ -152,7 +157,7 @@ internal static class NoraSubscriptionStore
     {
         var rows = new CurrentRows(subscription.AppMetadata.LocalGeneration,
             subscription.Servers.Where(server => !server.IsRetained && !NoraLegacySubscriptionNotice.IsTechnicalEntry(server))
-                .Select(server => server.Id).ToHashSet(StringComparer.OrdinalIgnoreCase));
+                .Select(DialIdentity).ToHashSet(StringComparer.OrdinalIgnoreCase));
         CurrentRowSets.AddOrUpdate(CurrentRowsKey(subscription.Id, subscription.AppMetadata), rows,
             (_, previous) => previous.Generation > rows.Generation ? previous : rows);
     }
@@ -160,15 +165,15 @@ internal static class NoraSubscriptionStore
     public static bool IsUsableServer(NoraSubscriptionServer server)
     {
         if (server.IsRetained || NoraLegacySubscriptionNotice.IsTechnicalEntry(server)) return false;
-        if (CurrentRowSets.TryGetValue(CurrentRowsKey(server.SubscriptionId, server.AppMetadata), out var current) && !current.UsableIds.Contains(server.Id)) return false;
-        try { ValidateConstrainedServerFields(server); return IsSupportedXrayProtocol(server.Protocol); }
+        if (CurrentRowSets.TryGetValue(CurrentRowsKey(server.SubscriptionId, server.AppMetadata), out var current) && !current.UsableIds.Contains(DialIdentity(server))) return false;
+        try { ValidateConstrainedServerFields(server); return server.Krot is not null || IsSupportedXrayProtocol(server.Protocol); }
         catch (Exception exception) when (exception is NoraAppException or InvalidOperationException or JsonException) { return false; }
     }
 
     private static void RequireCurrentTransportEntry(NoraSubscriptionServer server)
     {
-        if (server.IsRetained || NoraLegacySubscriptionNotice.IsTechnicalEntry(server) ||
-            CurrentRowSets.TryGetValue(CurrentRowsKey(server.SubscriptionId, server.AppMetadata), out var current) && !current.UsableIds.Contains(server.Id))
+        if (server.Krot is not null || server.IsRetained || NoraLegacySubscriptionNotice.IsTechnicalEntry(server) ||
+            CurrentRowSets.TryGetValue(CurrentRowsKey(server.SubscriptionId, server.AppMetadata), out var current) && !current.UsableIds.Contains(DialIdentity(server)))
             throw new NoraAppException("NORA-SUB-4001", "This subscription row cannot be used as a connection profile.");
     }
     // sing-box 1.13 can misclassify Roblox's RakNet-style UDP handshake as
@@ -388,6 +393,8 @@ internal static class NoraSubscriptionStore
         if (subscription.Servers.Count == 0)
         {
             Directory.Delete(dir, recursive: true);
+            CurrentRowSets[CurrentRowsKey(subscription.Id, subscription.AppMetadata)] = new CurrentRows(long.MaxValue, new HashSet<string>(StringComparer.OrdinalIgnoreCase));
+            NoraSubscriptionMetadata.Forget(subscription);
             return before > 0;
         }
 
@@ -398,6 +405,7 @@ internal static class NoraSubscriptionStore
             item.LocalPath = ServerPath(dir, item.Id);
         }
         WriteAllTextAtomic(subscriptionPath, JsonSerializer.Serialize(subscription, JsonOptions));
+        RegisterCurrentRows(subscription);
         return before != subscription.Servers.Count;
     }
 
@@ -949,6 +957,8 @@ internal static class NoraSubscriptionStore
 
     internal static NoraDnsPolicyDescription DescribeDnsPolicy(NoraSubscriptionServer server)
     {
+        if (server.Krot is not null)
+            return new NoraDnsPolicyDescription(NoraDnsPolicySource.Provider, true, true, "KRot DNS through VPN, local DNS for direct domains");
         var provider = ParseProviderDnsPolicy(server.RawConfigJson);
         var split = ParseXrayRoutingPolicy(server.RawConfigJson)?.Direct is { } direct &&
                     (direct.Domains.Count > 0 || direct.DomainSuffixes.Count > 0 ||
@@ -1690,6 +1700,8 @@ internal static class NoraSubscriptionStore
                 }
 
                 attempt.Token.ThrowIfCancellationRequested();
+                if (!redirectResult.MetadataTrusted && candidate.Servers.Any(server => server.Krot is not null))
+                    throw new NoraAppException("NORA-SUB-4004", "A KRot subscription requires the original HTTPS provider.");
                 if (candidate.BodyHasRejectedEntries && metadata is not null)
                     throw new NoraAppException("NORA-SUB-4003", "Subscription metadata requires a fully valid response body.");
                 if (candidate.BodyHasRejectedEntries && parsed?.AppMetadata.HasV1Policy == true)
@@ -1705,7 +1717,7 @@ internal static class NoraSubscriptionStore
                 if (metadata is not null && !candidateMetadataAccepted)
                     throw new NoraAppException("NORA-SUB-4003", "Subscription metadata conflicts with the accepted candidate.");
                 var usable = candidate.Servers.Count(IsUsableServer);
-                var withRules = candidate.Servers.Count(s => IsUsableServer(s) && !string.IsNullOrEmpty(s.RawConfigJson));
+                var withRules = candidate.Servers.Count(s => IsUsableServer(s) && (s.Krot is not null || !string.IsNullOrEmpty(s.RawConfigJson)));
                 if (withRules > 0)
                 {
                     parsed = candidate;
@@ -1754,7 +1766,7 @@ internal static class NoraSubscriptionStore
             cancellationToken.ThrowIfCancellationRequested();
             using var request = new HttpRequestMessage(HttpMethod.Get, current);
             AddSubscriptionIdentityHeaders(request, userAgent, hwid, deviceName);
-            NoraSubscriptionMetadata.AddNegotiationHeaders(request);
+            NoraSubscriptionMetadata.AddNegotiationHeaders(request, metadataTrusted);
             var response = await http.SendAsync(request, HttpCompletionOption.ResponseHeadersRead, cancellationToken).ConfigureAwait(false);
             metadataTrusted &= NoraSubscriptionMetadata.SameTrustedOrigin(authorizedSource, response.RequestMessage?.RequestUri ?? current);
             if (response.StatusCode is not (HttpStatusCode.MovedPermanently or HttpStatusCode.Found or HttpStatusCode.SeeOther or
@@ -1838,7 +1850,7 @@ internal static class NoraSubscriptionStore
             cancellationToken.ThrowIfCancellationRequested();
             if (!IsUsableServer(server))
                 continue;
-            if (!NeedsCountryLookup(server.Country))
+            if (server.Krot is not null || sub.AppMetadata.Protected || !NeedsCountryLookup(server.Country))
                 continue;
             var resolved = await ResolveCountryAsync(http, server.Host, cancellationToken);
             if (string.IsNullOrWhiteSpace(resolved))
@@ -1942,7 +1954,7 @@ internal static class NoraSubscriptionStore
         var currentIds = sub.Servers.Select(server => server.Id).ToHashSet(StringComparer.OrdinalIgnoreCase);
         sub.RetainedServers = previous is null || previousMetadata is null ? [] :
             previous.Servers.Concat(previous.RetainedServers)
-                .Where(server => !NoraLegacySubscriptionNotice.IsTechnicalEntry(server) && !currentIds.Contains(server.Id))
+                .Where(server => server.Krot is null && !NoraLegacySubscriptionNotice.IsTechnicalEntry(server) && !currentIds.Contains(server.Id))
                 .GroupBy(server => server.Id, StringComparer.OrdinalIgnoreCase).Select(group => group.First()).ToList();
         foreach (var retained in sub.RetainedServers) retained.IsRetained = true;
         sub.AppMetadata = sub.AppMetadata with
@@ -2094,7 +2106,7 @@ internal static class NoraSubscriptionStore
     }
 
     public static bool IsAutomaticServer(NoraSubscriptionServer server)
-        => Regex.IsMatch(server.Name ?? "", @"(?:^|[^\p{L}\p{N}])(?:auto|авто)(?:$|[^\p{L}\p{N}])",
+        => server.Krot is null && Regex.IsMatch(server.Name ?? "", @"(?:^|[^\p{L}\p{N}])(?:auto|авто)(?:$|[^\p{L}\p{N}])",
             RegexOptions.IgnoreCase | RegexOptions.CultureInvariant);
 
     // An AUTO entry often represents a provider-managed front door. If that front door
@@ -2140,6 +2152,7 @@ internal static class NoraSubscriptionStore
 
     public static string DescribeSubscriptionProtocol(NoraSubscriptionServer server)
     {
+        if (server.Krot is not null) return "KRot";
         var transport = NormalizeXrayNetwork(server.Network);
         var protocol = server.Protocol.Contains("VMESS", StringComparison.OrdinalIgnoreCase) ? "VMess" :
             server.Protocol.Contains("TROJAN", StringComparison.OrdinalIgnoreCase) ? "Trojan" : "VLESS";
@@ -2840,6 +2853,8 @@ internal static class NoraSubscriptionStore
         }
         sub.Servers = rows;
         sub.BodyHasRejectedEntries = invalidRows > 0;
+        if (invalidRows > 0 && rows.Any(server => server.Krot is not null))
+            throw new NoraAppException("NORA-SUB-4004", "The mixed subscription contains invalid records.");
         if (invalidRows > 0) log($"Ignored {invalidRows} non-connectable provider record(s).");
         var legacyProtection = Header(headers, "hide-settings").Trim() == "1" ||
             compatibilityPayload.Split(['\r', '\n']).Any(line => line.Trim().Equals("#hide-settings: 1", StringComparison.OrdinalIgnoreCase));
@@ -2850,7 +2865,7 @@ internal static class NoraSubscriptionStore
         var parsedServerCount = sub.Servers.Count;
         sub.Servers = DeduplicateServers(sub.Servers).ToList();
         if (sub.Servers.Count == 0)
-            throw new NoraAppException("NORA-SUB-4003", "Subscription contains no supported VLESS, VMess or Trojan servers.");
+            throw new NoraAppException("NORA-SUB-4003", "Subscription contains no supported KRot, VLESS, VMess or Trojan servers.");
         if (parsedServerCount != sub.Servers.Count)
             log($"Ignored {parsedServerCount - sub.Servers.Count} duplicate subscription server(s).");
         log($"Imported subscription `{sub.Title}` with {sub.Servers.Count} supported servers.");
@@ -2960,6 +2975,7 @@ internal static class NoraSubscriptionStore
 
     private static string ProviderEntryIdentity(NoraSubscriptionServer server)
     {
+        if (server.Krot is { } krot) return "krot-v1|" + krot.ProfileIdentity;
         var name = NormalizeUnicodeText(server.Name ?? "");
         var normalizedName = Regex.Replace(name, @"\s+", " ").Trim().ToLowerInvariant();
         if (Regex.IsMatch(normalizedName, @"(?:внизу|below|обход(?:ы|ной)|4g\s*/?\s*lte)", RegexOptions.IgnoreCase | RegexOptions.CultureInvariant))
@@ -2974,6 +2990,7 @@ internal static class NoraSubscriptionStore
 
     internal static string RuntimeIdentity(NoraSubscriptionServer server)
     {
+        if (server.Krot is { } krot) return "krot-v1|" + krot.Revision;
         var outbound = ExtractSupportedXrayOutbound(server.RawConfigJson, server.Protocol) ?? BuildXrayVlessOutbound(server);
         outbound["tag"] = "proxy";
         RemoveLocalInterfaceBindings(outbound);
@@ -3049,9 +3066,26 @@ internal static class NoraSubscriptionStore
         var configs = doc.RootElement.ValueKind == JsonValueKind.Array
             ? doc.RootElement.EnumerateArray().ToList()
             : [doc.RootElement];
+        var revisions = new Dictionary<string, string>(StringComparer.Ordinal);
         foreach (var cfg in configs)
         {
             index++;
+            if (cfg.ValueKind == JsonValueKind.String && cfg.GetString() is { } key && key.StartsWith("nora1.", StringComparison.Ordinal))
+            {
+                var node = NoraKrotSubscription.Parse(key);
+                var krot = node.Krot!;
+                if (revisions.TryGetValue(krot.ProfileIdentity, out var previous) && previous != krot.Revision)
+                    throw new NoraAppException("NORA-SUB-4004", "Conflicting KRot entries share a profile identifier.");
+                revisions[krot.ProfileIdentity] = krot.Revision;
+                node.Country = GuessCountry(node.Name, node.Host);
+                yield return node;
+                continue;
+            }
+            if (cfg.ValueKind != JsonValueKind.Object)
+            {
+                rejectedEntry();
+                continue;
+            }
             if (!cfg.TryGetProperty("outbounds", out var outbounds) || outbounds.ValueKind != JsonValueKind.Array)
             {
                 rejectedEntry();
@@ -3220,6 +3254,13 @@ internal static class NoraSubscriptionStore
 
     private static void ValidateConstrainedServerFields(NoraSubscriptionServer server)
     {
+        if (server.Krot is not null || server.Protocol == "KRot")
+        {
+            if (server.Protocol != "KRot" || server.Krot is null || string.IsNullOrWhiteSpace(server.Krot.ProtectedPayload) ||
+                server.Krot.ProfileIdentity is not { Length: 64 } || server.Krot.Revision is not { Length: 64 })
+                throw new NoraAppException("NORA-SUB-4004", "A KRot subscription is missing its encrypted profile.");
+            return;
+        }
         static bool Invalid(string value) => value.EnumerateRunes().Any(rune => Rune.IsWhiteSpace(rune) || Rune.IsControl(rune) ||
             Rune.GetUnicodeCategory(rune) == UnicodeCategory.Format);
         static string? Text(JsonNode? value) => value is JsonValue scalar && scalar.TryGetValue<string>(out var text) ? text : null;
@@ -4171,7 +4212,7 @@ internal sealed class XrayCoreProcess(NoraSubscriptionServer server, Action<stri
     {
         if (_xray is not null)
             return;
-        if (!NoraSubscriptionStore.IsUsableServer(server))
+        if (server.Krot is not null || !NoraSubscriptionStore.IsUsableServer(server))
             throw new NoraAppException("NORA-SUB-4001", "This subscription row cannot be used as a connection profile.");
         cancellationToken.ThrowIfCancellationRequested();
         var xrayExe = NoraSubscriptionStore.XrayPath();

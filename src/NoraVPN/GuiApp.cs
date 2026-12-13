@@ -1524,7 +1524,7 @@ internal sealed class MainWindow : Form
     }
 }
 
-internal sealed class NvpCoreProcess(string profilePath, Action<string> log, bool selectiveMode = false) : IVpnCoreProcess
+internal sealed class NvpCoreProcess(string profilePath, Action<string> log, bool selectiveMode = false, string? subscriptionRevision = null) : IVpnCoreProcess
 {
     private Process? _process;
     private readonly TaskCompletionSource _ready = new(TaskCreationOptions.RunContinuationsAsynchronously);
@@ -1544,6 +1544,8 @@ internal sealed class NvpCoreProcess(string profilePath, Action<string> log, boo
         };
         psi.ArgumentList.Add(selectiveMode ? "client-selective" : "client");
         psi.ArgumentList.Add(profilePath);
+        if (subscriptionRevision is not null)
+            psi.ArgumentList.Add(subscriptionRevision);
 
         _process = new Process { StartInfo = psi, EnableRaisingEvents = true };
         _process.OutputDataReceived += (_, e) => HandleLine(e.Data);
@@ -2149,11 +2151,8 @@ internal static class NoraProfileImporter
         throw new InvalidOperationException("Unsupported key. Expected nora1, VLESS Reality, or AWG/WireGuard config.");
     }
 
-    private static NoraImportResult ImportKRot(string key, Action<string> log)
+    internal static NvpConfig ParseKrotProfile(JsonElement root)
     {
-        var json = DecodeNoraPayload(key);
-        using var doc = JsonDocument.Parse(json);
-        var root = doc.RootElement;
         if (!string.Equals(root.GetProperty("schema").GetString(), "nora-connection-key-v1", StringComparison.Ordinal))
             throw new InvalidOperationException("Unsupported NORA key schema.");
 
@@ -2200,14 +2199,21 @@ internal static class NoraProfileImporter
             ListenPort = port
         };
 
-        var dir = Path.Combine(NoraAppState.DataRoot, "profiles", Sanitize(profileId));
+        return profile;
+    }
+
+    private static NoraImportResult ImportKRot(string key, Action<string> log)
+    {
+        using var doc = JsonDocument.Parse(DecodeNoraPayload(key));
+        var profile = ParseKrotProfile(doc.RootElement);
+        var dir = Path.Combine(NoraAppState.DataRoot, "profiles", Sanitize(profile.ProfileId));
         Directory.CreateDirectory(dir);
         var profilePath = Path.Combine(dir, "client-profile.json");
         File.WriteAllText(profilePath, JsonSerializer.Serialize(profile, NvpConfig.JsonOptions()));
         File.WriteAllText(Path.Combine(dir, "connection.key"), key);
         NoraAppState.SaveActiveProfilePath(profilePath);
         TryCopyPortableProfile(profilePath);
-        log("Imported KRot key for " + host + ":" + port);
+        log("Imported KRot key for " + profile.Servers[0].Address + ":" + profile.ListenPort);
 
         return new NoraImportResult
         {

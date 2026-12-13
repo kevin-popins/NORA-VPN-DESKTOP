@@ -25,9 +25,14 @@ internal static class Program
     [STAThread]
     public static int Main(string[] args)
     {
+        if (args is ["users-sync", var serverProfile])
+            return NvpProfileStore.SyncUsers(serverProfile, Console.In, Console.Out);
 #if WINDOWS
         if (args.Length == 1 && args[0].Equals("import-input-selftest", StringComparison.OrdinalIgnoreCase))
             return NoraImportInput.RunSelfTest(Console.Out);
+
+        if (args.Length == 1 && args[0].Equals("krot-subscription-selftest", StringComparison.OrdinalIgnoreCase))
+            return NoraKrotSubscriptionTests.Run(Console.Out);
 
         if (args.Length == 1 && args[0].Equals("technical-row-selftest", StringComparison.OrdinalIgnoreCase))
             return NoraTechnicalRowSelfTests.RunSelfTest(Console.Out);
@@ -469,6 +474,7 @@ internal static class Program
             Console.WriteLine("  nvp xray-diag <subscription-server.json> [result.log]");
             Console.WriteLine("  nvp user-add <server-profile.json> <credential.json>");
             Console.WriteLine("  nvp user-disable <server-profile.json> <credential-id>");
+            Console.WriteLine("  nvp users-sync <server-profile.json>  (read managed snapshot from stdin)");
             Console.WriteLine("  nvp errors");
             Console.WriteLine("  nvp error-selftest");
             Console.WriteLine("  nvp crypt5-selftest");
@@ -623,7 +629,13 @@ internal static class Program
 #endif
             }
 
-            var config = NvpConfig.Load(args[1]);
+            var config =
+#if WINDOWS
+                args[0] == "client-selective" && args.Length == 3
+                ? NoraKrotSubscription.LoadCurrentProfile(args[1], args[2])
+                :
+#endif
+                NvpConfig.Load(args[1]);
             if (args[0] == "server")
                 new NvpServer(config).RunAsync().GetAwaiter().GetResult();
             else if (args[0] is "client" or "client-selective")
@@ -1034,6 +1046,10 @@ internal sealed class NvpConfig
     public string CredentialId { get; set; } = "";
     public string CredentialKey { get; set; } = "";
     public List<NvpCredential> Credentials { get; set; } = [];
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public string? PanelOwner { get; set; }
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingDefault)]
+    public long PanelRevision { get; set; }
     public List<NvpServerEntry> Servers { get; set; } = [];
     public NvpTunnelConfig Tunnel { get; set; } = new();
     public string TransportProfile { get; set; } = "tcp_emergency_morph_v1";
@@ -1075,7 +1091,7 @@ internal sealed class NvpConfig
 
         foreach (var credential in Credentials)
         {
-            if (!credential.Enabled)
+            if (!credential.Enabled || credential.ExpiresAt <= DateTimeOffset.UtcNow)
                 continue;
             if (string.IsNullOrWhiteSpace(credential.Id) || string.IsNullOrWhiteSpace(credential.Key))
                 continue;
@@ -1098,13 +1114,17 @@ internal sealed class NvpCredential
     public string Name { get; set; } = "";
     public bool Enabled { get; set; } = true;
     public string CreatedAt { get; set; } = "";
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public DateTimeOffset? ExpiresAt { get; set; }
+    [JsonExtensionData]
+    public Dictionary<string, JsonElement>? ExtraFields { get; set; }
     public string LastOnlineAt { get; set; } = "";
     public long UplinkBytes { get; set; }
     public long DownlinkBytes { get; set; }
     public string ClientIp { get; set; } = "";
 }
 
-internal static class NvpProfileStore
+internal static partial class NvpProfileStore
 {
     public static void AddCredential(string profilePath, NvpCredential credential)
     {
@@ -1166,7 +1186,14 @@ internal static class NvpProfileStore
             var temp = profilePath + ".tmp-" + Environment.ProcessId + "-" + Guid.NewGuid().ToString("N");
             try
             {
-                File.WriteAllText(temp, JsonSerializer.Serialize(config, NvpConfig.JsonOptions()));
+                var fileOptions = new FileStreamOptions { Mode = FileMode.CreateNew, Access = FileAccess.Write };
+                if (!OperatingSystem.IsWindows())
+                    fileOptions.UnixCreateMode = UnixFileMode.UserRead | UnixFileMode.UserWrite;
+                using (var file = new FileStream(temp, fileOptions))
+                {
+                    JsonSerializer.Serialize(file, config, NvpConfig.JsonOptions());
+                    file.Flush(flushToDisk: true);
+                }
                 File.Move(temp, profilePath, overwrite: true);
             }
             finally
@@ -1480,6 +1507,8 @@ internal sealed class NvpServer(NvpConfig config)
         }
         catch (Exception ex)
         {
+            if (!string.IsNullOrEmpty(config.PanelOwner))
+                throw new InvalidDataException("Managed profile unavailable", ex);
             Console.WriteLine("[server] profile reload failed; using last startup profile: " + ex.Message);
             return config;
         }
@@ -1495,7 +1524,8 @@ internal sealed class NvpServer(NvpConfig config)
         lock (_sessionsLock)
         {
             if (resumable && NvpResumeTickets.TryValidate(requestedTicket, credential, out var sessionId) &&
-                _sessionsById.TryGetValue(sessionId, out var existing) && existing.CanResume(credential.Id))
+                _sessionsById.TryGetValue(sessionId, out var existing) && existing.CanResume(credential.Id) &&
+                existing.Matches(credential, CredentialClientIp(credential, runtimeConfig)))
             {
                 Console.WriteLine("[server] resume accepted for " + credential.Id + " session=" + sessionId);
                 return new NvpResumePlan(existing, existing.ResumeTicket, Resumed: true);
@@ -1505,7 +1535,7 @@ internal sealed class NvpServer(NvpConfig config)
             var relayClientIp = AllocateRelayClientIp(wireClientIp, runtimeConfig);
             var newSessionId = Convert.ToHexString(RandomNumberGenerator.GetBytes(16)).ToLowerInvariant();
             var ticket = resumable ? NvpResumeTickets.Issue(credential, newSessionId, DateTimeOffset.UtcNow.AddHours(12)) : "";
-            var session = new NvpServerSession(credential.Id, wireClientIp, relayClientIp, newSessionId, ticket, resumable);
+            var session = new NvpServerSession(credential.Id, credential.Key, wireClientIp, relayClientIp, newSessionId, ticket, resumable);
             _sessionsByRelayIp[relayClientIp] = session;
             if (resumable)
                 _sessionsById[newSessionId] = session;
@@ -1578,13 +1608,23 @@ internal sealed class NvpServer(NvpConfig config)
         while (true)
         {
             await Task.Delay(TimeSpan.FromSeconds(2));
-            var runtimeConfig = LoadRuntimeConfig();
-            var enabled = new HashSet<string>(runtimeConfig.ActiveCredentials().Select(x => x.Id), StringComparer.Ordinal);
+            Dictionary<string, NvpCredential> enabled;
+            try
+            {
+                enabled = LoadRuntimeConfig().ActiveCredentials().ToDictionary(x => x.Id, StringComparer.Ordinal);
+            }
+            catch (InvalidDataException)
+            {
+                Console.WriteLine("[server] managed profile unavailable, suspending access");
+                enabled = new(StringComparer.Ordinal);
+            }
             List<NvpServerSession> revoked;
             List<NvpServerSession> expired;
             lock (_sessionsLock)
             {
-                revoked = _sessionsByRelayIp.Values.Where(session => !enabled.Contains(session.CredentialId)).Distinct().ToList();
+                revoked = _sessionsByRelayIp.Values.Where(session =>
+                    !enabled.TryGetValue(session.CredentialId, out var current) ||
+                    !session.Matches(current, CredentialClientIp(current, config))).Distinct().ToList();
                 expired = _sessionsByRelayIp.Values.Where(session => session.IsExpired(DateTimeOffset.UtcNow)).Distinct().ToList();
             }
             foreach (var session in revoked)
@@ -1624,7 +1664,7 @@ internal sealed class NvpServer(NvpConfig config)
         }
     }
 
-    private sealed class NvpServerSession(string credentialId, string wireClientIp, string relayClientIp, string sessionId, string resumeTicket, bool resumable)
+    private sealed class NvpServerSession(string credentialId, string credentialKey, string wireClientIp, string relayClientIp, string sessionId, string resumeTicket, bool resumable)
     {
         private const int MaxResumeBacklogBytes = 512 * 1024;
         private readonly object _transportLock = new();
@@ -1637,6 +1677,8 @@ internal sealed class NvpServer(NvpConfig config)
         private int _resumeBacklogBytes;
         public string CredentialId { get; } = credentialId;
         public string WireClientIp { get; } = wireClientIp;
+        public bool Matches(NvpCredential current, string ip)
+            => current.Key == credentialKey && WireClientIp == ip;
         public string RelayClientIp { get; } = relayClientIp;
         public string SessionId { get; } = sessionId;
         public string ResumeTicket { get; } = resumeTicket;
@@ -2011,7 +2053,7 @@ internal sealed class NvpLinuxClientSession(NvpConfig config, Action<string>? lo
                         Log($"tun->relay #{count} {len}b {NvpPacketTrace.Describe(buffer.AsSpan(0, len))}");
                     var toRelay = buffer.AsSpan(0, len).ToArray();
                     NvpPacketTrace.RepairIpv4Checksums(toRelay);
-                    var secure = _secure ?? throw new IOException("KRot transport is unavailable");
+                    var secure = await ActiveTransportAsync(_cts.Token);
                     try
                     {
                         await secure.WriteFrameAsync(NvpFrameType.Packet, toRelay, _cts.Token);
@@ -2041,7 +2083,7 @@ internal sealed class NvpLinuxClientSession(NvpConfig config, Action<string>? lo
             {
                 while (!_cts.IsCancellationRequested)
                 {
-                    var secure = _secure ?? throw new IOException("KRot transport is unavailable");
+                    var secure = await ActiveTransportAsync(_cts.Token);
                     NvpFrame frame;
                     try
                     {
@@ -2065,7 +2107,14 @@ internal sealed class NvpLinuxClientSession(NvpConfig config, Action<string>? lo
                         await _tun.WritePacketAsync(toTun, _cts.Token);
                     }
                     else if (frame.Type == NvpFrameType.Ping)
-                        await secure.WriteFrameAsync(NvpFrameType.Pong, ReadOnlyMemory<byte>.Empty, _cts.Token);
+                    {
+                        try { await secure.WriteFrameAsync(NvpFrameType.Pong, ReadOnlyMemory<byte>.Empty, _cts.Token); }
+                        catch (Exception) when (!_cts.IsCancellationRequested)
+                        {
+                            if (!await ResumeTransportAsync(secure, _cts.Token))
+                                throw;
+                        }
+                    }
                     else if (frame.Type == NvpFrameType.Close)
                         break;
                 }
@@ -2140,7 +2189,7 @@ internal sealed class NvpLinuxClientSession(NvpConfig config, Action<string>? lo
             tcp.NoDelay = true;
             var stream = tcp.GetStream();
             Log(requireResume ? "Reconnecting TLS cover channel" : "TCP cover channel established");
-            var handshake = await NvpHandshake.ConnectAsync(stream, config, server, resumeTicket);
+            var handshake = await NvpHandshake.ConnectAsync(stream, config, server, resumeTicket).WaitAsync(ct);
             if (requireResume && !handshake.ResumeAccepted)
                 throw new IOException("Server did not accept the resume ticket");
             var oldTcp = _tcp;
@@ -2158,6 +2207,16 @@ internal sealed class NvpLinuxClientSession(NvpConfig config, Action<string>? lo
             tcp.Dispose();
             throw;
         }
+    }
+
+    private async ValueTask<NvpSecureStream> ActiveTransportAsync(CancellationToken ct)
+    {
+        if (Volatile.Read(ref _secure) is { } current)
+            return current;
+        // The opposite pump may be attaching a fresh socket to the existing session.
+        await _resumeGate.WaitAsync(ct);
+        try { return _secure ?? throw new IOException("KRot transport is unavailable"); }
+        finally { _resumeGate.Release(); }
     }
 
     private async Task<bool> ResumeTransportAsync(NvpSecureStream failedTransport, CancellationToken ct)
@@ -2180,7 +2239,12 @@ internal sealed class NvpLinuxClientSession(NvpConfig config, Action<string>? lo
                 attempt++;
                 try
                 {
-                    await OpenTransportAsync(_resumeTicket, requireResume: true, ct);
+                    using var attemptCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
+                    var remaining = deadline - DateTimeOffset.UtcNow;
+                    if (remaining <= TimeSpan.Zero)
+                        break;
+                    attemptCts.CancelAfter(remaining < TimeSpan.FromSeconds(15) ? remaining : TimeSpan.FromSeconds(15));
+                    await OpenTransportAsync(_resumeTicket, requireResume: true, attemptCts.Token);
                     Log($"KRot session resumed after transport loss (attempt {attempt})");
                     return true;
                 }
@@ -2206,7 +2270,7 @@ internal sealed class NvpClientSession(NvpConfig config, Action<string>? log = n
 {
     private TcpClient? _tcp;
     private Stream? _stream;
-    private NvpSecureStream? _secure;
+    private volatile NvpSecureStream? _secure;
     private WintunDevice? _tun;
     private CancellationTokenSource? _cts;
     private Task? _uplink;
@@ -2291,7 +2355,7 @@ internal sealed class NvpClientSession(NvpConfig config, Action<string>? log = n
                             Log($"tun->relay #{count} {packet.Length}b {NvpPacketTrace.Describe(packet.Span)}");
                         var toRelay = packet.ToArray();
                         NvpPacketTrace.RepairIpv4Checksums(toRelay);
-                        var secure = _secure ?? throw new IOException("KRot transport is unavailable");
+                        var secure = await ActiveTransportAsync(_cts.Token);
                         try
                         {
                             await secure.WriteFrameAsync(NvpFrameType.Packet, toRelay, _cts.Token);
@@ -2322,7 +2386,7 @@ internal sealed class NvpClientSession(NvpConfig config, Action<string>? log = n
             {
                 while (!_cts.IsCancellationRequested)
                 {
-                    var secure = _secure ?? throw new IOException("KRot transport is unavailable");
+                    var secure = await ActiveTransportAsync(_cts.Token);
                     NvpFrame frame;
                     try
                     {
@@ -2346,7 +2410,17 @@ internal sealed class NvpClientSession(NvpConfig config, Action<string>? log = n
                         _tun.WritePacket(toTun);
                     }
                     else if (frame.Type == NvpFrameType.Ping)
-                        await secure.WriteFrameAsync(NvpFrameType.Pong, ReadOnlyMemory<byte>.Empty, _cts.Token);
+                    {
+                        try { await secure.WriteFrameAsync(NvpFrameType.Pong, ReadOnlyMemory<byte>.Empty, _cts.Token); }
+                        catch (IOException) when (!_cts.IsCancellationRequested)
+                        {
+                            if (!await ResumeTransportAsync(secure, _cts.Token)) throw;
+                        }
+                        catch (ObjectDisposedException) when (!_cts.IsCancellationRequested)
+                        {
+                            if (!await ResumeTransportAsync(secure, _cts.Token)) throw;
+                        }
+                    }
                     else if (frame.Type == NvpFrameType.Close)
                         break;
                 }
@@ -2477,7 +2551,7 @@ internal sealed class NvpClientSession(NvpConfig config, Action<string>? log = n
             tcp.NoDelay = true;
             var stream = tcp.GetStream();
             Log(requireResume ? "Reconnecting TLS cover channel" : "TCP cover channel established");
-            var handshake = await NvpHandshake.ConnectAsync(stream, config, server, resumeTicket);
+            var handshake = await NvpHandshake.ConnectAsync(stream, config, server, resumeTicket).WaitAsync(ct);
             if (requireResume && !handshake.ResumeAccepted)
                 throw new IOException("Server did not accept the resume ticket");
             var oldTcp = _tcp;
@@ -2497,6 +2571,16 @@ internal sealed class NvpClientSession(NvpConfig config, Action<string>? log = n
         }
     }
 
+    private async ValueTask<NvpSecureStream> ActiveTransportAsync(CancellationToken ct)
+    {
+        if (_secure is { } active) return active;
+        // The opposite direction may be reconnecting while a packet arrives.
+        // Wait for that one owner to finish before treating a null slot as fatal.
+        await _resumeGate.WaitAsync(ct);
+        try { return _secure ?? throw new IOException("KRot transport is unavailable"); }
+        finally { _resumeGate.Release(); }
+    }
+
     private async Task<bool> ResumeTransportAsync(NvpSecureStream failedTransport, CancellationToken ct)
     {
         if (Volatile.Read(ref _stopping) != 0 || string.IsNullOrWhiteSpace(_resumeTicket))
@@ -2509,22 +2593,26 @@ internal sealed class NvpClientSession(NvpConfig config, Action<string>? log = n
             _secure = null;
             _stream?.Dispose();
             _tcp?.Dispose();
-            var deadline = DateTimeOffset.UtcNow.AddSeconds(85);
+            using var window = CancellationTokenSource.CreateLinkedTokenSource(ct);
+            window.CancelAfter(TimeSpan.FromSeconds(85));
             var attempt = 0;
             Exception? last = null;
-            while (!ct.IsCancellationRequested && DateTimeOffset.UtcNow < deadline)
+            while (!window.IsCancellationRequested)
             {
                 attempt++;
                 try
                 {
-                    await OpenTransportAsync(_resumeTicket, requireResume: true, ct);
+                    using var attemptCts = CancellationTokenSource.CreateLinkedTokenSource(window.Token);
+                    attemptCts.CancelAfter(TimeSpan.FromSeconds(12));
+                    await OpenTransportAsync(_resumeTicket, requireResume: true, attemptCts.Token);
                     Log($"KRot session resumed after transport loss (attempt {attempt})");
                     return true;
                 }
                 catch (Exception ex) when (!ct.IsCancellationRequested)
                 {
                     last = ex;
-                    await Task.Delay(TimeSpan.FromMilliseconds(Math.Min(4000, 250 * attempt)), ct);
+                    try { await Task.Delay(TimeSpan.FromMilliseconds(Math.Min(4000, 250 * attempt)), window.Token); }
+                    catch (OperationCanceledException) when (!ct.IsCancellationRequested) { break; }
                 }
             }
             Log("KRot resume window expired" + (last is null ? "" : ": " + last.Message));

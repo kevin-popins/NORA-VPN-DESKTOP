@@ -1886,7 +1886,7 @@ internal sealed partial class NoraWpfWindow : Window
                 return;
 
             _heroGrid?.Excite();
-            if (_state == TunnelState.Connected)
+            if (_state == TunnelState.Connected || _core is NoraKrotSubscriptionCore)
                 await DisconnectAsync();
             else
                 await ConnectAsync();
@@ -4455,6 +4455,12 @@ internal sealed partial class NoraWpfWindow : Window
             replacement = current.FirstOrDefault();
         if (replacement is not null)
         {
+            if (_activeSubscriptionServer.Krot is not null && _core is not null &&
+                !NoraSubscriptionStore.SameRuntimeConnection(replacement, _activeSubscriptionServer))
+            {
+                _pendingSubscriptionSelection = replacement;
+                return;
+            }
             _pendingSubscriptionSelection = null;
             // A retained node preserves the existing selection and committed
             // display policy; it never becomes a fresh selection or probe.
@@ -4487,7 +4493,7 @@ internal sealed partial class NoraWpfWindow : Window
         {
             var deletingActive = _activeSubscriptionServer is not null &&
                                  string.Equals(_activeSubscriptionServer.SubscriptionId, sub.Id, StringComparison.OrdinalIgnoreCase);
-            if (deletingActive && _state == TunnelState.Connected && !await DisconnectAsync(NoraOperation.Disconnect))
+            if (deletingActive && (_state == TunnelState.Connected || _core is NoraKrotSubscriptionCore) && !await DisconnectAsync(NoraOperation.Disconnect))
                 return;
 
             await _subscriptionRefreshCoordinator.RunExclusiveSyncAsync(() => NoraSubscriptionStore.DeleteSubscription(sub));
@@ -4524,7 +4530,7 @@ internal sealed partial class NoraWpfWindow : Window
         {
             var deletingActive = _activeSubscriptionServer is not null &&
                                  string.Equals(_activeSubscriptionServer.LocalPath, server.LocalPath, StringComparison.OrdinalIgnoreCase);
-            if (deletingActive && _state == TunnelState.Connected && !await DisconnectAsync(NoraOperation.Disconnect))
+            if (deletingActive && (_state == TunnelState.Connected || _core is NoraKrotSubscriptionCore) && !await DisconnectAsync(NoraOperation.Disconnect))
                 return;
 
             await _subscriptionRefreshCoordinator.RunExclusiveSyncAsync(() => NoraSubscriptionStore.DeleteServer(server));
@@ -4597,6 +4603,8 @@ internal sealed partial class NoraWpfWindow : Window
         }
 
         var shouldReconnect = _state == TunnelState.Connected;
+        if (!shouldReconnect && _core is NoraKrotSubscriptionCore && !await DisconnectAsync(NoraOperation.SwitchServer))
+            return;
         if (shouldReconnect)
         {
             ShowToast("Switching server", $"Reconnecting to {NoraProtectedDisplay.Redact(server.Name)}...", ToastKind.Info);
@@ -4630,6 +4638,8 @@ internal sealed partial class NoraWpfWindow : Window
         }
 
         var shouldReconnect = _state == TunnelState.Connected;
+        if (!shouldReconnect && _core is NoraKrotSubscriptionCore && !await DisconnectAsync(NoraOperation.SwitchServer))
+            return;
         if (shouldReconnect)
         {
             var profileName = ProfileListItem.From(path, _activeProfilePath).Name;
@@ -6180,7 +6190,7 @@ internal sealed partial class NoraWpfWindow : Window
                 server.Port,
                 _activeSubscriptionServer.LocalPath,
                 _activeSubscriptionServer,
-                ExpectEndpointExit: false);
+                ExpectEndpointExit: _activeSubscriptionServer.Krot is not null);
         }
 
         if (string.IsNullOrWhiteSpace(_activeProfilePath) || !File.Exists(_activeProfilePath) || server.Host == "0.0.0.0")
@@ -6199,8 +6209,8 @@ internal sealed partial class NoraWpfWindow : Window
 
     private static IVpnCoreProcess CreateDiagnosticCore(NoraDiagnosticTarget target, Action<string> log)
     {
-        if (target.SubscriptionServer is not null)
-            return new XrayCoreProcess(target.SubscriptionServer, log);
+        if (target.SubscriptionServer is { } server)
+            return server.Krot is null ? new XrayCoreProcess(server, log) : new NoraKrotSubscriptionCore(server, log);
         if (target.Protocol.Contains("AWG", StringComparison.OrdinalIgnoreCase))
             return new AwgCoreProcess(target.ProfilePath, log);
         return new NvpCoreProcess(target.ProfilePath, log);
@@ -6255,7 +6265,7 @@ internal sealed partial class NoraWpfWindow : Window
                            !string.IsNullOrWhiteSpace(_activeExternalProtocol);
         var supportedSelection = !hasSelection ||
                                  (_activeSubscriptionServer is not null &&
-                                  _activeSubscriptionServer.Protocol.Contains("VLESS", StringComparison.OrdinalIgnoreCase)) ||
+                                  (_activeSubscriptionServer.Krot is not null || _activeSubscriptionServer.Protocol.Contains("VLESS", StringComparison.OrdinalIgnoreCase))) ||
                                  (_activeSubscriptionServer is null && _activeConfig is not null &&
                                   string.IsNullOrWhiteSpace(_activeExternalProtocol));
         if (enabled && !supportedSelection)
@@ -6389,6 +6399,8 @@ internal sealed partial class NoraWpfWindow : Window
     {
         if (_discordModeTransitionInProgress && !fromDiscordModeTransition)
             return;
+        if (_core is NoraKrotSubscriptionCore && _state == TunnelState.Failed && !await DisconnectAsync())
+            return;
         if (!fromDiscordModeTransition && _core is null && _state is TunnelState.Ready or TunnelState.Failed)
             ApplyPendingSubscriptionSelection();
         if (_core is null && _activeSubscriptionServer is not null &&
@@ -6410,7 +6422,7 @@ internal sealed partial class NoraWpfWindow : Window
 
         var discordMode = NoraDiscordModeSettings.Enabled;
         var discordSelectionSupported = _activeSubscriptionServer is not null
-            ? _activeSubscriptionServer.Protocol.Contains("VLESS", StringComparison.OrdinalIgnoreCase)
+            ? (_activeSubscriptionServer.Krot is not null || _activeSubscriptionServer.Protocol.Contains("VLESS", StringComparison.OrdinalIgnoreCase))
             : _activeConfig is not null && string.IsNullOrWhiteSpace(_activeExternalProtocol);
         if (discordMode && !discordSelectionSupported)
         {
@@ -6490,7 +6502,11 @@ internal sealed partial class NoraWpfWindow : Window
                 AppendLog("Detected other tunnel adapters: " + string.Join(", ", competing));
 
             var backend = "KRot";
-            if (_activeSubscriptionServer is not null)
+            if (_activeSubscriptionServer is { Krot: not null } krot)
+            {
+                startedCore = new NoraKrotSubscriptionCore(krot, HandleCoreLine, discordMode);
+            }
+            else if (_activeSubscriptionServer is not null)
             {
                 if (!NoraSubscriptionStore.IsSupportedXrayProtocol(_activeSubscriptionServer.Protocol))
                     throw new InvalidOperationException("No backend is available for subscription protocol " + _activeSubscriptionServer.Protocol);
@@ -6645,6 +6661,12 @@ internal sealed partial class NoraWpfWindow : Window
                 if (_state != TunnelState.Connected || !ReferenceEquals(_core, core))
                     return;
                 _connectedFor.Stop();
+                if (core is NoraKrotSubscriptionCore { HoldingRoutes: true })
+                {
+                    ApplyState(TunnelState.Failed);
+                    ShowToast("KRot interrupted", "Tunnel traffic stays blocked. Press Disconnect to restore normal routing.", ToastKind.Error);
+                    return;
+                }
                 _core = null;
                 ApplyState(TunnelState.Failed);
                 ReportFailure(NoraOperation.BackendRuntime, new InvalidOperationException("VPN backend stopped unexpectedly after the data plane was verified."));
@@ -6656,7 +6678,7 @@ internal sealed partial class NoraWpfWindow : Window
     {
         // Xray and AWG endpoints may relay through a different public egress IP.
         // Only the self-hosted KRot profile guarantees endpoint IP == exit IP.
-        var expectedExit = core is NvpCoreProcess ? CurrentServerInfo().Host : "";
+        var expectedExit = core is NvpCoreProcess or NoraKrotSubscriptionCore ? CurrentServerInfo().Host : "";
         await NoraDataPlaneProbe.VerifyAsync(core, timeout, AppendLog, expectedExit, cancellationToken);
         if (core is XrayCoreProcess xray)
             xray.RememberSuccessfulEndpoint();
@@ -7373,6 +7395,7 @@ internal sealed partial class NoraWpfWindow : Window
                 TunnelState.Connecting => "Connecting",
                 TunnelState.Connected => "Connected",
                 TunnelState.Disconnecting => "Stopping",
+                TunnelState.Failed when _core is NoraKrotSubscriptionCore => "Disconnect",
                 TunnelState.Failed => "Failed",
                 _ => "Connect"
             };
@@ -7603,6 +7626,7 @@ internal sealed partial class NoraWpfWindow : Window
 
     private async Task ProbeActiveAsync(string path)
     {
+        if (IsSnapshotRender()) return;
         if (_state is TunnelState.Connected or TunnelState.Connecting or TunnelState.Disconnecting)
             return;
         if (_activeSubscriptionServer is not null)

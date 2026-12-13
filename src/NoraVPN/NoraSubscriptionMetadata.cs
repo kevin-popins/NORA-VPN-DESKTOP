@@ -33,11 +33,11 @@ internal static class NoraSubscriptionMetadata
     private static readonly ConcurrentDictionary<string, NoraSubscriptionMetadataState> Committed = new(StringComparer.Ordinal);
     private static readonly UTF8Encoding StrictUtf8 = new(false, true);
 
-    internal static void AddNegotiationHeaders(HttpRequestMessage request)
+    internal static void AddNegotiationHeaders(HttpRequestMessage request, bool trusted = true)
     {
         request.Headers.TryAddWithoutValidation("X-Nora-Client", "nora-windows");
         request.Headers.TryAddWithoutValidation("X-Nora-Metadata-Accept", "1");
-        request.Headers.TryAddWithoutValidation("X-Nora-Capabilities", "display-v1");
+        request.Headers.TryAddWithoutValidation("X-Nora-Capabilities", trusted ? "display-v1, krot-v1" : "display-v1");
     }
     internal static string BindSource(string source)
     {
@@ -199,10 +199,10 @@ internal static class NoraSubscriptionMetadata
             var cleared = Merge(first, ParseHeader(Header(false, 6, now.ToUnixTimeSeconds(), label: null), binding, now)!, binding, now, out var clearAccepted);
             using var request = new HttpRequestMessage(HttpMethod.Get, "https://subscription.example.test/display-fixture");
             AddNegotiationHeaders(request);
-            var negotiation = request.Headers.GetValues("X-Nora-Capabilities").Single() == "display-v1";
+            var negotiation = request.Headers.GetValues("X-Nora-Capabilities").Single() == "display-v1, krot-v1";
             var passed = parsed && repeatedAccepted && repeated.IssuedAtUnix == first.IssuedAtUnix && !ttlConflict && !policyConflict && !replay && !older && !otherSource &&
                 expiredRetained.Protected && expiredRetained.PublicLabel == first.PublicLabel && clearAccepted && !cleared.Protected && cleared.PublicLabel == "" && negotiation;
-            output.WriteLine($"SUBSCRIPTION DISPLAY METADATA SELF-TEST {(passed ? "PASS" : "FAIL")}: schema={parsed}; sticky_replay_source_ttl={passed}; display_only={negotiation}");
+            output.WriteLine($"SUBSCRIPTION DISPLAY METADATA SELF-TEST {(passed ? "PASS" : "FAIL")}: schema={parsed}; sticky_replay_source_ttl={passed}; capabilities={negotiation}");
             return passed ? 0 : 1;
         }
         catch (Exception exception) { output.WriteLine("SUBSCRIPTION DISPLAY METADATA SELF-TEST FAIL: " + exception.GetType().Name); return 1; }

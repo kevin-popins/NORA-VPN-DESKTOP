@@ -426,11 +426,11 @@ internal static class NoraDiscordRouting
     private static string CreateSessionTunInterfaceName()
         => "NORA-Xray-D-" + Guid.NewGuid().ToString("N", CultureInfo.InvariantCulture)[..8];
 
-    public static async Task CheckConfigAsync(string configPath, TimeSpan timeout, CancellationToken cancellationToken)
+    public static async Task CheckConfigAsync(string configPath, TimeSpan timeout, CancellationToken cancellationToken, bool discordMode = true)
     {
         var executable = NoraSubscriptionStore.SingBoxPath();
         if (!File.Exists(executable))
-            throw new NoraAppException("NORA-DIS-9101", "sing-box.exe is missing from the NORA portable folder.");
+            throw new NoraAppException(discordMode ? "NORA-DIS-9101" : "NORA-CON-2005", "sing-box.exe is missing from the NORA portable folder.");
 
         var psi = new ProcessStartInfo(executable)
         {
@@ -443,7 +443,7 @@ internal static class NoraDiscordRouting
         psi.ArgumentList.Add("check");
         psi.ArgumentList.Add("-c");
         psi.ArgumentList.Add(configPath);
-        using var process = Process.Start(psi) ?? throw new NoraAppException("NORA-DIS-9102", "Discord routing validation could not start.");
+        using var process = Process.Start(psi) ?? throw new NoraAppException(discordMode ? "NORA-DIS-9102" : "NORA-KRT-3005", "Routing validation could not start.");
         var stdout = process.StandardOutput.ReadToEndAsync();
         var stderr = process.StandardError.ReadToEndAsync();
         using var timeoutCts = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
@@ -459,7 +459,7 @@ internal static class NoraDiscordRouting
         }
         var output = ((await stdout) + Environment.NewLine + (await stderr)).Trim();
         if (process.ExitCode != 0)
-            throw new NoraAppException("NORA-DIS-9102", "Discord routing configuration was rejected: " + output);
+            throw new NoraAppException(discordMode ? "NORA-DIS-9102" : "NORA-KRT-3005", "Routing configuration was rejected: " + output);
     }
 
     public static int RunSelfTest(TextWriter output)
@@ -527,7 +527,7 @@ internal static class NoraDiscordRouting
         }
     }
 
-    private static async Task<string> FindPhysicalInterfaceNameAsync(CancellationToken cancellationToken)
+    internal static async Task<string> FindPhysicalInterfaceNameAsync(CancellationToken cancellationToken)
     {
         var snapshot = await NoraNetworkInterfaceCache.GetSnapshotAsync(
             cancellationToken: cancellationToken).ConfigureAwait(false);
@@ -563,13 +563,18 @@ internal static class NoraDiscordRouting
            value.Contains("amnezia", StringComparison.OrdinalIgnoreCase) ||
            value.Contains("wireguard", StringComparison.OrdinalIgnoreCase) ||
            value.Contains("virtual", StringComparison.OrdinalIgnoreCase) ||
+           value.Contains("radmin", StringComparison.OrdinalIgnoreCase) ||
+           value.Contains("hamachi", StringComparison.OrdinalIgnoreCase) ||
            value.Contains("nora", StringComparison.OrdinalIgnoreCase);
 }
 
-internal sealed class NoraDiscordTunProcess(Func<CancellationToken, Task<string>> buildConfig, Action<string> log) : IVpnCoreProcess
+internal sealed class NoraSelectiveTunProcess(Func<CancellationToken, Task<string>> buildConfig, Action<string> log,
+    bool discordMode = true, CancellationToken cancellationToken = default) : IVpnCoreProcess
 {
     private Process? _process;
     private string _configPath = "";
+    private string RouterName => discordMode ? "discord-router" : "krot-router";
+    private NoraAppException Failure(string reason) => new(discordMode ? "NORA-DIS-9103" : "NORA-KRT-3005", RouterName + " " + reason);
     private readonly TaskCompletionSource _ready = new(TaskCreationOptions.RunContinuationsAsynchronously);
     private readonly TaskCompletionSource _exited = new(TaskCreationOptions.RunContinuationsAsynchronously);
 
@@ -577,12 +582,13 @@ internal sealed class NoraDiscordTunProcess(Func<CancellationToken, Task<string>
     {
         var executable = NoraSubscriptionStore.SingBoxPath();
         if (!File.Exists(executable))
-            throw new NoraAppException("NORA-DIS-9101", "sing-box.exe is missing from the NORA portable folder.");
+            throw new NoraAppException(discordMode ? "NORA-DIS-9101" : "NORA-CON-2005", "sing-box.exe is missing from the NORA portable folder.");
         var runtime = Path.Combine(NoraAppState.DataRoot, "runtime");
         Directory.CreateDirectory(runtime);
-        _configPath = Path.Combine(runtime, "discord-router-" + Guid.NewGuid().ToString("N", CultureInfo.InvariantCulture) + ".json");
-        File.WriteAllText(_configPath, await buildConfig(CancellationToken.None));
-        await NoraDiscordRouting.CheckConfigAsync(_configPath, TimeSpan.FromSeconds(10), CancellationToken.None);
+        _configPath = Path.Combine(runtime, RouterName + "-" + Guid.NewGuid().ToString("N", CultureInfo.InvariantCulture) + ".json");
+        File.WriteAllText(_configPath, await buildConfig(cancellationToken));
+        await NoraDiscordRouting.CheckConfigAsync(_configPath, TimeSpan.FromSeconds(10), cancellationToken, discordMode);
+        cancellationToken.ThrowIfCancellationRequested();
 
         var psi = new ProcessStartInfo(executable)
         {
@@ -601,17 +607,17 @@ internal sealed class NoraDiscordTunProcess(Func<CancellationToken, Task<string>
         _process.Exited += (_, _) =>
         {
             if (!_ready.Task.IsCompleted)
-                _ready.TrySetException(new NoraAppException("NORA-DIS-9103", "Discord routing stopped before it became ready."));
+                _ready.TrySetException(Failure("stopped before it became ready."));
             _exited.TrySetResult();
         };
         if (!_process.Start())
-            throw new NoraAppException("NORA-DIS-9103", "Discord routing could not start.");
+            throw Failure("could not start.");
         _process.BeginOutputReadLine();
         _process.BeginErrorReadLine();
         using var timeoutCts = new CancellationTokenSource(timeout);
         using var registration = timeoutCts.Token.Register(() =>
-            _ready.TrySetException(new NoraAppException("NORA-DIS-9103", "Discord routing did not become ready in time.")));
-        await _ready.Task;
+            _ready.TrySetException(Failure("did not become ready in time.")));
+        await _ready.Task.WaitAsync(cancellationToken);
     }
 
     public async Task StopAsync(TimeSpan timeout)
@@ -632,11 +638,11 @@ internal sealed class NoraDiscordTunProcess(Func<CancellationToken, Task<string>
     {
         if (string.IsNullOrWhiteSpace(line))
             return;
-        log("[discord-router] " + line);
+        log("[" + RouterName + "] " + line);
         if (line.Contains("panic", StringComparison.OrdinalIgnoreCase) ||
             line.Contains("fatal", StringComparison.OrdinalIgnoreCase) ||
             line.Contains("access is denied", StringComparison.OrdinalIgnoreCase))
-            _ready.TrySetException(new NoraAppException("NORA-DIS-9103", line));
+            _ready.TrySetException(Failure(line));
         else if (line.Contains("started", StringComparison.OrdinalIgnoreCase))
             _ready.TrySetResult();
     }
@@ -646,7 +652,7 @@ internal sealed class NoraDiscordKrotCoreProcess : IVpnCoreProcess, INoraDiscord
 {
     private readonly NvpConfig _config;
     private readonly NvpCoreProcess _krot;
-    private readonly NoraDiscordTunProcess _router;
+    private readonly NoraSelectiveTunProcess _router;
     private readonly Action<string> _log;
     private readonly TaskCompletionSource _exited = new(TaskCreationOptions.RunContinuationsAsynchronously);
     private bool _verified;
@@ -656,7 +662,7 @@ internal sealed class NoraDiscordKrotCoreProcess : IVpnCoreProcess, INoraDiscord
         _config = NvpConfig.Load(profilePath);
         _log = log;
         _krot = new NvpCoreProcess(profilePath, log, selectiveMode: true);
-        _router = new NoraDiscordTunProcess(
+        _router = new NoraSelectiveTunProcess(
             cancellationToken => NoraDiscordRouting.BuildForInterfaceAsync(_config.Tunnel.InterfaceName, cancellationToken),
             log);
     }
