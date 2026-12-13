@@ -1542,6 +1542,8 @@ internal sealed class NvpCoreProcess(string profilePath, Action<string> log, boo
             CreateNoWindow = true,
             WorkingDirectory = AppContext.BaseDirectory
         };
+        // Only GUI-managed children treat a closed input pipe as disconnect.
+        psi.Environment["NORA_MANAGED_STDIN"] = "1";
         psi.ArgumentList.Add(selectiveMode ? "client-selective" : "client");
         psi.ArgumentList.Add(profilePath);
         if (subscriptionRevision is not null)

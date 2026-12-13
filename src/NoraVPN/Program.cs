@@ -1907,18 +1907,25 @@ internal sealed class NvpClient(NvpConfig config, bool selectiveMode = false)
         if (!IsAdministrator())
             throw new InvalidOperationException("Run nvp.exe as Administrator/root so it can create TUN routes");
 
+        using var lifetime = new CancellationTokenSource();
         await using var session = new NvpClientSession(config, line => Console.WriteLine("[client] " + line), selectiveMode);
         Console.CancelKeyPress += (_, e) =>
         {
             e.Cancel = true;
-            session.Stop();
+            lifetime.Cancel();
         };
-        var stdinStop = NvpConsole.CreateInteractiveStopTask(session.Stop);
-        await session.StartAsync();
-        Console.WriteLine(selectiveMode
-            ? "[client] selective tunnel is up. Press Ctrl+C to stop."
-            : "[client] tunnel is up. Press Ctrl+C to stop.");
-        await Task.WhenAny(session.WaitAsync(), stdinStop);
+        var managed = Environment.GetEnvironmentVariable("NORA_MANAGED_STDIN") == "1";
+        var stdinStop = NvpConsole.CreateInteractiveStopTask(lifetime.Cancel, managed);
+        try
+        {
+            await session.StartAsync(lifetime.Token);
+            lifetime.Token.ThrowIfCancellationRequested();
+            Console.WriteLine(selectiveMode
+                ? "[client] selective tunnel is up. Press Ctrl+C to stop."
+                : "[client] tunnel is up. Press Ctrl+C to stop.");
+            await Task.WhenAny(session.WaitAsync(), stdinStop);
+        }
+        catch (OperationCanceledException) when (lifetime.IsCancellationRequested) { }
     }
 
     public static bool IsAdministrator()
@@ -1957,9 +1964,9 @@ internal sealed class NvpLinuxClient(NvpConfig config)
 
 internal static class NvpConsole
 {
-    public static Task CreateInteractiveStopTask(Action stop)
+    public static Task CreateInteractiveStopTask(Action stop, bool managed = false)
     {
-        if (Console.IsInputRedirected)
+        if (!managed && Console.IsInputRedirected)
             return Task.Delay(Timeout.InfiniteTimeSpan);
         return Task.Run(async () =>
         {
@@ -1968,9 +1975,12 @@ internal static class NvpConsole
                 while (true)
                 {
                     var line = await Console.In.ReadLineAsync();
-                    if (line is null)
-                        continue;
-                    if (line.Equals("stop", StringComparison.OrdinalIgnoreCase))
+                    if (line is null && !managed)
+                    {
+                        await Task.Delay(Timeout.InfiniteTimeSpan);
+                        return;
+                    }
+                    if (line is null || line.Equals("stop", StringComparison.OrdinalIgnoreCase))
                     {
                         stop();
                         return;
@@ -2278,6 +2288,7 @@ internal sealed class NvpClientSession(NvpConfig config, Action<string>? log = n
     private Task? _metrics;
     private NvpServerEntry? _server;
     private string? _publicIpBefore;
+    private bool _networkStarted;
     private readonly SemaphoreSlim _resumeGate = new(1, 1);
     private string? _resumeTicket;
     private int _stopping;
@@ -2288,7 +2299,7 @@ internal sealed class NvpClientSession(NvpConfig config, Action<string>? log = n
 
     public bool IsRunning => _cts is { IsCancellationRequested: false };
 
-    public async Task StartAsync()
+    public async Task StartAsync(CancellationToken lifetime)
     {
         if (IsRunning)
             return;
@@ -2303,17 +2314,20 @@ internal sealed class NvpClientSession(NvpConfig config, Action<string>? log = n
             throw new NoraAppException("NORA-KRT-3001", "Profile lint failed; refusing to start unsafe profile");
 
         _server = config.Servers[0];
-        _cts = new CancellationTokenSource();
+        _cts = CancellationTokenSource.CreateLinkedTokenSource(lifetime);
         Log($"Connecting to {_server.Address}:{_server.Port}");
-        try
+        if (!selectiveMode)
         {
-            _publicIpBefore = await NvpDiagnostics.ResolvePublicIpAsync(TimeSpan.FromSeconds(8), CancellationToken.None);
-            Log("Public IP before connect: " + _publicIpBefore);
-        }
-        catch (Exception ex)
-        {
-            _publicIpBefore = null;
-            Log("Public IP probe before connect unavailable: " + ex.Message);
+            try
+            {
+                _publicIpBefore = await NvpDiagnostics.ResolvePublicIpAsync(TimeSpan.FromSeconds(8), _cts.Token);
+                Log("Public IP before connect: " + _publicIpBefore);
+            }
+            catch (Exception ex) when (!_cts.IsCancellationRequested)
+            {
+                _publicIpBefore = null;
+                Log("Public IP probe before connect unavailable: " + ex.Message);
+            }
         }
 
         _secure = await OpenTransportAsync(null, requireResume: false, _cts.Token);
@@ -2325,6 +2339,8 @@ internal sealed class NvpClientSession(NvpConfig config, Action<string>? log = n
         foreach (var warning in WindowsNet.ActiveVpnWarnings(config))
             Log("Route warning: " + warning);
         Log(selectiveMode ? "Preparing selective KRot interface" : "Applying Windows routes and DNS");
+        lifetime.ThrowIfCancellationRequested();
+        _networkStarted = true;
         if (selectiveMode)
             WindowsNet.ConfigureSelective(config, _server.Address, _tun.InterfaceIndex);
         else
@@ -2412,11 +2428,7 @@ internal sealed class NvpClientSession(NvpConfig config, Action<string>? log = n
                     else if (frame.Type == NvpFrameType.Ping)
                     {
                         try { await secure.WriteFrameAsync(NvpFrameType.Pong, ReadOnlyMemory<byte>.Empty, _cts.Token); }
-                        catch (IOException) when (!_cts.IsCancellationRequested)
-                        {
-                            if (!await ResumeTransportAsync(secure, _cts.Token)) throw;
-                        }
-                        catch (ObjectDisposedException) when (!_cts.IsCancellationRequested)
+                        catch (Exception ex) when (!_cts.IsCancellationRequested && ex is IOException or ObjectDisposedException)
                         {
                             if (!await ResumeTransportAsync(secure, _cts.Token)) throw;
                         }
@@ -2508,19 +2520,11 @@ internal sealed class NvpClientSession(NvpConfig config, Action<string>? log = n
     public void Stop()
     {
         var cts = _cts;
-        if (cts is null || cts.IsCancellationRequested || Interlocked.Exchange(ref _stopping, 1) != 0)
+        if (cts is null || Interlocked.Exchange(ref _stopping, 1) != 0)
             return;
 
         Log("Disconnecting");
-        _ = _secure?.WriteFrameAsync(NvpFrameType.Close, ReadOnlyMemory<byte>.Empty, CancellationToken.None).ContinueWith(_ => { });
         cts.Cancel();
-        if (_server is not null && OperatingSystem.IsWindows())
-        {
-            if (selectiveMode)
-                WindowsNet.RestoreSelective(config, _server.Address, _tun?.InterfaceIndex);
-            else
-                WindowsNet.RestoreClient(config, _server.Address, _tun?.InterfaceIndex);
-        }
         Log($"Data-plane counters: tun->relay={_tunToRelayPackets}/{_tunToRelayBytes}b relay->tun={_relayToTunPackets}/{_relayToTunBytes}b");
     }
 
@@ -2533,6 +2537,21 @@ internal sealed class NvpClientSession(NvpConfig config, Action<string>? log = n
             await _downlink.ContinueWith(_ => { });
         if (_metrics is not null)
             await _metrics.ContinueWith(_ => { });
+        if (_secure is { } secure)
+        {
+            using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(1));
+            try { await secure.WriteFrameAsync(NvpFrameType.Close, ReadOnlyMemory<byte>.Empty, timeout.Token); }
+            catch (Exception ex) when (ex is IOException or InvalidOperationException or OperationCanceledException) { }
+        }
+        // Only the owning RunAsync disposes the session. A simultaneous task exit
+        // and GUI stop cannot race routing cleanup or return before it completes.
+        if (_networkStarted && _server is not null && OperatingSystem.IsWindows())
+        {
+            if (selectiveMode)
+                WindowsNet.RestoreSelective(config, _server.Address, _tun?.InterfaceIndex);
+            else
+                WindowsNet.RestoreClient(config, _server.Address, _tun?.InterfaceIndex);
+        }
         _stream?.Dispose();
         _tcp?.Dispose();
         _tun?.Dispose();

@@ -62,6 +62,7 @@ internal static class NoraKrotSubscriptionTests
                     .All(path => !File.ReadAllText(path).Contains(key) && !File.ReadAllText(path).Contains("test-credential")), "private at rest");
             Require(!NoraDiagnosticRedactor.Sanitize(key).Contains(key), "diagnostic key redaction");
             VerifyLifecycleAsync(first).GetAwaiter().GetResult();
+            VerifyManagedStopAsync().GetAwaiter().GetResult();
             var oldRevision = first.Krot!.Revision;
             var oldConfig = NoraKrotSubscription.LoadCurrentProfile(first.LocalPath, oldRevision);
             Require(oldConfig.CredentialId == "test-credential" && oldConfig.CredentialKey.Length == 44, "standalone-compatible key");
@@ -106,7 +107,7 @@ internal static class NoraKrotSubscriptionTests
             Require(removed.Servers.Single().Krot is null && !NoraSubscriptionStore.IsUsableServer(only.Servers[0]) &&
                 !NoraSubscriptionStore.TryLoadServer(first.LocalPath, out _) &&
                 Blocked(() => NoraKrotSubscription.LoadCurrentProfile(first.LocalPath, oldRevision)), "revocation");
-            output.WriteLine("KROT SUBSCRIPTION PASS: one fetch, mixed order, DPAPI, protection, rotation, stale/removed keys, split DNS, IPv6 rejection, native sing-box check, cancellation, relay loss, router exit");
+            output.WriteLine("KROT SUBSCRIPTION PASS: one fetch, mixed order, DPAPI, protection, rotation, stale/removed keys, split DNS, IPv6 rejection, native sing-box check, cancellation, relay loss, router exit, GUI stop and EOF");
             return 0;
         }
         catch (Exception ex) { output.WriteLine("KROT SUBSCRIPTION FAIL: " + ex.Message); return 1; }
@@ -115,6 +116,22 @@ internal static class NoraKrotSubscriptionTests
             Environment.SetEnvironmentVariable("NORA_DATA_ROOT", priorRoot);
             if (Directory.Exists(root)) Directory.Delete(root, recursive: true);
         }
+    }
+
+    private static async Task VerifyManagedStopAsync()
+    {
+        var prior = Console.In;
+        try
+        {
+            foreach (var command in new[] { "other\nstop\n", "" })
+            {
+                var stops = 0;
+                Console.SetIn(new StringReader(command));
+                await NvpConsole.CreateInteractiveStopTask(() => stops++, managed: true).WaitAsync(TimeSpan.FromSeconds(2));
+                Require(stops == 1, "stop command or closed child pipe");
+            }
+        }
+        finally { Console.SetIn(prior); }
     }
 
     private static async Task VerifyLifecycleAsync(NoraSubscriptionServer server)
