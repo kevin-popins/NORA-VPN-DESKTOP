@@ -2754,10 +2754,10 @@ internal sealed class NvpDiagnostics
         TcpClient? tcp = null;
         try
         {
-            tcp = new TcpClient();
+            tcp = new TcpClient { NoDelay = true };
             await tcp.ConnectAsync(server.Address, server.Port, timeout.Token);
             var stream = tcp.GetStream();
-            var handshake = await NvpHandshake.ConnectAsync(stream, config, server);
+            var handshake = await NvpHandshake.ConnectAsync(stream, config, server).WaitAsync(timeout.Token);
             var secure = handshake.Secure;
             secureForFailure = secure;
             if (!secure.KeyUpdateEnabled)
