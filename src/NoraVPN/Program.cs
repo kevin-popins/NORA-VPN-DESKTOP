@@ -3027,8 +3027,8 @@ internal static class NvpHandshake
 
         await NvpCoverPrelude.WriteClientBootstrapAsync(stream, config, server, hello, CancellationToken.None);
 
-        await ReadHttpResponseAsync(stream);
-        var parsed = ParseServerHello(await ReadServerHelloBytesAsync(stream, CancellationToken.None), config, clientNonce);
+        using var responseTimeout = new CancellationTokenSource(TimeSpan.FromSeconds(15));
+        var parsed = ParseServerHello(await ReadServerHelloAsync(stream, responseTimeout.Token), config, clientNonce);
 
         using var peer = ECDiffieHellman.Create();
         peer.ImportSubjectPublicKeyInfo(parsed.PublicKey, out _);
@@ -3425,53 +3425,42 @@ internal static class NvpHandshake
         return new NvpHttpRequest(method, path, header, headers, body);
     }
 
-    private static async Task ReadHttpResponseAsync(Stream stream)
+    private static async Task<byte[]> ReadServerHelloAsync(Stream stream, CancellationToken ct)
     {
+        // A cover response is not a ServerHello. Read exactly the HTTP body before
+        // parsing its fields so a rejected key cannot make us wait for another record.
         var bytes = new List<byte>(512);
         var one = new byte[1];
         while (true)
         {
-            if (await stream.ReadAsync(one) != 1)
+            if (await stream.ReadAsync(one, ct) != 1)
                 throw new EndOfStreamException();
             bytes.Add(one[0]);
             var n = bytes.Count;
-            if (n >= 4 && bytes[n - 4] == '\r' && bytes[n - 3] == '\n' && bytes[n - 2] == '\r' && bytes[n - 1] == '\n')
-                return;
             if (n > 8192)
-                throw new InvalidOperationException("HTTP response too large");
+                throw new InvalidDataException("HTTP response too large");
+            if (n >= 4 && bytes[n - 4] == '\r' && bytes[n - 3] == '\n' && bytes[n - 2] == '\r' && bytes[n - 1] == '\n')
+                break;
         }
-    }
 
-    private static async Task<byte[]> ReadServerHelloBytesAsync(Stream stream, CancellationToken ct)
-    {
-        using var ms = new MemoryStream();
-        var nonce = await ReadExactAsync(stream, 16, ct);
-        ms.Write(nonce);
-        var publicKey = await ReadVariableAsync(stream, 4096, "server public key", ct);
-        ms.Write(ToU16(publicKey.Length));
-        ms.Write(publicKey);
-        var capabilities = await ReadVariableAsync(stream, 8192, "server capabilities", ct);
-        ms.Write(ToU16(capabilities.Length));
-        ms.Write(capabilities);
-        var mac = await ReadExactAsync(stream, 32, ct);
-        ms.Write(mac);
-        return ms.ToArray();
-    }
-
-    private static async Task<byte[]> ReadVariableAsync(Stream stream, int maxLength, string label, CancellationToken ct)
-    {
-        var lenBytes = await ReadExactAsync(stream, 2, ct);
-        var len = BinaryPrimitives.ReadUInt16BigEndian(lenBytes);
-        if (len > maxLength)
-            throw new InvalidOperationException(label + " is too large");
-        return await ReadExactAsync(stream, len, ct);
-    }
-
-    private static byte[] ToU16(int value)
-    {
-        var bytes = new byte[2];
-        BinaryPrimitives.WriteUInt16BigEndian(bytes, (ushort)value);
-        return bytes;
+        var lines = Encoding.ASCII.GetString(bytes.ToArray()).Split("\r\n");
+        if (lines[0].Split(' ', 3) is not ["HTTP/1.1" or "HTTP/1.0", "200", ..])
+            throw new InvalidDataException("KRot session was not accepted");
+        int length = -1;
+        foreach (var line in lines.Skip(1))
+        {
+            var fields = line.Split(':', 2);
+            if (fields[0].Equals("Transfer-Encoding", StringComparison.OrdinalIgnoreCase))
+                throw new InvalidDataException("Unsupported handshake encoding");
+            if (!fields[0].Equals("Content-Length", StringComparison.OrdinalIgnoreCase))
+                continue;
+            if (length != -1 || fields.Length != 2 ||
+                !int.TryParse(fields[1].Trim(), NumberStyles.None, CultureInfo.InvariantCulture, out length))
+                throw new InvalidDataException("Invalid handshake length");
+        }
+        if (length is < 52 or > (52 + 4096 + 8192))
+            throw new InvalidDataException("Invalid handshake length");
+        return await ReadExactAsync(stream, length, ct);
     }
 
     private static async Task<byte[]> ReadExactAsync(Stream stream, int len, CancellationToken ct)
