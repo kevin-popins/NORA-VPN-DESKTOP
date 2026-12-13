@@ -62,6 +62,22 @@ internal sealed class NoraKrotSubscriptionCore : IVpnCoreProcess, INoraDiscordMo
             new JsonObject { ["protocol"] = "dns", ["action"] = "hijack-dns" },
             new JsonObject { ["domain_suffix"] = directDomains, ["action"] = "route", ["outbound"] = "direct" }
         };
+        var dnsRules = new JsonArray
+        {
+            new JsonObject { ["domain_suffix"] = directDomains!.DeepClone(), ["server"] = "regional" }
+        };
+        if (policy.Block.DomainSuffixes.Count > 0)
+        {
+            // Reject before broader direct suffixes (including .ru) and before
+            // either resolver is queried. Do not retain a DNS answer for them.
+            var blocked = new JsonObject
+            {
+                ["domain_suffix"] = JsonSerializer.SerializeToNode(policy.Block.DomainSuffixes),
+                ["action"] = "reject"
+            };
+            rules.Insert(4, blocked);
+            dnsRules.Insert(0, blocked.DeepClone());
+        }
         if (policy.Direct.IpCidrs.Count > 0)
             rules.Add(new JsonObject
             {
@@ -79,7 +95,7 @@ internal sealed class NoraKrotSubscriptionCore : IVpnCoreProcess, INoraDiscordMo
                     new { type = "udp", tag = "tunnel", server = tunnel.Dns[0], detour = "krot" },
                     new { type = "local", tag = "regional" }
                 },
-                rules = new[] { new { domain_suffix = policy.Direct.DomainSuffixes, server = "regional" } },
+                rules = dnsRules,
                 reverse_mapping = true,
                 strategy = "ipv4_only",
                 final = "tunnel"

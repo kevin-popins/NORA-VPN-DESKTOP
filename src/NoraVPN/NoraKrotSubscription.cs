@@ -41,7 +41,7 @@ internal sealed class NoraKrotSubscription
                 Security = "tls",
                 Sni = endpoint.TlsName,
                 Fingerprint = "",
-                RuleCount = policy.DirectMatcherCount,
+                RuleCount = policy.DirectMatcherCount + policy.Block.DomainSuffixes.Count,
                 Krot = new NoraKrotSubscription
                 {
                     ProfileIdentity = Digest(Encoding.UTF8.GetBytes(config.ProfileId)),
@@ -132,6 +132,16 @@ internal sealed class NoraKrotSubscription
             }
             var policy = new NoraRoutePolicy();
             policy.Direct.DomainSuffixes.AddRange(suffixes);
+            if (routing.TryGetProperty("blocked_domains", out var blocked))
+            {
+                if (blocked.GetArrayLength() > 32768) throw Invalid();
+                foreach (var item in blocked.EnumerateArray())
+                {
+                    var suffix = new IdnMapping().GetAscii(item.GetString() ?? "").ToLowerInvariant();
+                    if (!suffix.Contains('.') || !IsHostname(suffix)) throw Invalid();
+                    policy.Block.DomainSuffixes.Add(suffix);
+                }
+            }
             long count = 0;
             foreach (var item in networks.EnumerateArray())
             {

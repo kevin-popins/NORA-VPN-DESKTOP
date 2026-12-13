@@ -2105,6 +2105,12 @@ internal static class NoraSubscriptionStore
         PersistSubscriptionSnapshot(subscription, dir);
     }
 
+    internal static NoraSubscriptionServer? SingleKrotChoice(IEnumerable<NoraSubscriptionServer> rows)
+    {
+        var choices = rows.Where(IsUsableServer).Take(2).ToArray();
+        return choices is [{ Krot: not null } only] ? only : null;
+    }
+
     public static bool IsAutomaticServer(NoraSubscriptionServer server)
         => server.Krot is null && Regex.IsMatch(server.Name ?? "", @"(?:^|[^\p{L}\p{N}])(?:auto|авто)(?:$|[^\p{L}\p{N}])",
             RegexOptions.IgnoreCase | RegexOptions.CultureInvariant);

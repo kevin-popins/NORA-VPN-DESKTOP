@@ -4094,7 +4094,7 @@ internal sealed partial class NoraWpfWindow : Window
             ToolTip = NoraProtectedDisplay.Redact(sub.Title)
         }));
 
-        var meta = $"{sub.Servers.Count} servers";
+        var meta = sub.Servers.Count == 1 ? "1 server" : $"{sub.Servers.Count} servers";
         if (sub.ExpireUnix > 0)
         {
             var left = DateTimeOffset.FromUnixTimeSeconds(sub.ExpireUnix) - DateTimeOffset.UtcNow;
@@ -4448,6 +4448,17 @@ internal sealed partial class NoraWpfWindow : Window
                               NoraSubscriptionStore.SameProviderEntry(server, _activeSubscriptionServer))
                           ?? preserved.FirstOrDefault(server =>
                               NoraSubscriptionStore.SameRuntimeConnection(server, _activeSubscriptionServer));
+        if (replacement is { IsRetained: true } && NoraSubscriptionStore.SingleKrotChoice(current) is { } only)
+        {
+            // A removed Xray row is a recovery record, never the active choice
+            // on a KRot-only renewal. Keep a live session until disconnection.
+            if (_core is not null)
+            {
+                _pendingSubscriptionSelection = only;
+                return;
+            }
+            replacement = only;
+        }
         // A provider may replace its entire node set while one of the old nodes is
         // still carrying the live tunnel. Never make the UI selection disagree
         // with that active core; the user can choose a new node after disconnecting.
@@ -6669,6 +6680,7 @@ internal sealed partial class NoraWpfWindow : Window
                 }
                 _core = null;
                 ApplyState(TunnelState.Failed);
+                ApplyPendingSubscriptionSelection();
                 ReportFailure(NoraOperation.BackendRuntime, new InvalidOperationException("VPN backend stopped unexpectedly after the data plane was verified."));
             });
         });
@@ -7144,7 +7156,15 @@ internal sealed partial class NoraWpfWindow : Window
         var saved = NoraAppState.TryLoadActiveProfilePath();
         var portable = Path.Combine(AppContext.BaseDirectory, "client-profile.json");
         if (!string.IsNullOrWhiteSpace(saved) && NoraSubscriptionStore.TryLoadServer(saved, out var server))
+        {
+            if (server.IsRetained)
+            {
+                var current = NoraSubscriptionStore.LoadAll().FirstOrDefault(s => s.Id == server.SubscriptionId);
+                if (current is not null)
+                    server = NoraSubscriptionStore.SingleKrotChoice(current.Servers) ?? server;
+            }
             SetActiveSubscriptionServer(server, preserveExistingSelection: true);
+        }
         else if (!string.IsNullOrWhiteSpace(saved) && File.Exists(saved) && !IsSubscriptionMirrorPath(saved))
             SetActiveProfile(saved);
         else if (File.Exists(portable))

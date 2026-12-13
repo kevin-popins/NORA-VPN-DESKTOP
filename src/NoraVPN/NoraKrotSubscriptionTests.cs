@@ -24,8 +24,10 @@ internal static class NoraKrotSubscriptionTests
                     profile_id = "stable-fixture", display_name = name,
                     credentials = new { credential_id = "test-credential", credential_key = Convert.ToBase64String(Enumerable.Repeat(version, 32).ToArray()) },
                     server = new { host, port = 443, tls_name = "test.example.org", cover_host = "test.example.org" },
-                    tunnel = new { client_ip = "10.66.0.10", server_ip = "10.66.0.1", cidr = "10.66.0.0/24", dns = new[] { "1.1.1.1" } },
-                    routing = new { direct_domains = new[] { "ru", "xn--p1ai", "yandex.com" }, direct_ips = new[] { ip } }
+                    tunnel = new { client_ip = version == 1 ? "10.66.0.10" : "10.66.1.10", server_ip = "10.66.0.1",
+                        cidr = version == 1 ? "10.66.0.0/24" : "10.66.0.0/16", dns = new[] { "1.1.1.1" } },
+                    routing = new { direct_domains = new[] { "ru", "xn--p1ai", "yandex.com" }, direct_ips = new[] { ip },
+                        blocked_domains = new[] { "blocked.ru", "deny.yandex.com" } }
                 }));
             object xray = new
             {
@@ -90,8 +92,11 @@ internal static class NoraKrotSubscriptionTests
                 vpn.GetProperty("bind_interface").GetString() == profile.Tunnel.InterfaceName &&
                 vpn.GetProperty("inet4_bind_address").GetString() == profile.Tunnel.ClientIp &&
                 dns.GetProperty("final").GetString() == "tunnel" && dns.GetProperty("servers")[0].GetProperty("detour").GetString() == "krot" &&
-                rules[4].GetProperty("domain_suffix").EnumerateArray().Select(e => e.GetString()).ToHashSet().SetEquals(["ru", "su", "xn--p1ai", "yandex.com"]) &&
-                rules[5].GetProperty("ip_cidr")[0].GetString() == "203.0.113.0/24" &&
+                rules[4].GetProperty("action").GetString() == "reject" &&
+                rules[4].GetProperty("domain_suffix")[0].GetString() == "blocked.ru" &&
+                dns.GetProperty("rules")[0].GetProperty("action").GetString() == "reject" &&
+                rules[5].GetProperty("domain_suffix").EnumerateArray().Select(e => e.GetString()).ToHashSet().SetEquals(["ru", "su", "xn--p1ai", "yandex.com"]) &&
+                rules[6].GetProperty("ip_cidr")[0].GetString() == "203.0.113.0/24" &&
                 !router.Contains("test-credential"), "split route, strict default and DNS");
             var path = Path.Combine(root, "router.json");
             File.WriteAllText(path, router);
@@ -101,8 +106,16 @@ internal static class NoraKrotSubscriptionTests
                 Require(Blocked(() => Fetch(xray, malformed)), "invalid mixed generation");
             Require(Blocked(() => Fetch(key, Key("Conflict", 2))) &&
                 NoraKrotSubscription.LoadCurrentProfile(renewed.LocalPath, renewed.Krot.Revision).CredentialKey == profile.CredentialKey, "last good generation");
+            var oldXray = next.Servers.Single(row => row.Krot is null);
+            NoraAppState.SaveActiveProfilePath(oldXray.LocalPath);
             var only = NoraSubscriptionStore.Store(Fetch(key), url);
-            Require(only.Servers.Single().Krot is not null && only.RetainedServers.All(record => record.Krot is null), "KRot only");
+            Require(only.Servers.Single().Krot is not null && only.RetainedServers.All(record => record.Krot is null) &&
+                NoraSubscriptionStore.LoadAll().Single().Servers.Single().Protocol == "KRot" &&
+                NoraSubscriptionStore.TryLoadServer(first.LocalPath, out var saved) && saved.Protocol == "KRot" &&
+                !NoraSubscriptionStore.IsUsableServer(original.Servers[0]) &&
+                NoraSubscriptionStore.TryLoadServer(oldXray.LocalPath, out var retained) && retained.IsRetained &&
+                NoraSubscriptionStore.SingleKrotChoice(only.Servers)?.LocalPath == saved.LocalPath &&
+                NoraSubscriptionStore.SingleKrotChoice([saved, saved]) is null, "mixed to KRot only");
             var removed = NoraSubscriptionStore.Store(Fetch(xray), url);
             Require(removed.Servers.Single().Krot is null && !NoraSubscriptionStore.IsUsableServer(only.Servers[0]) &&
                 !NoraSubscriptionStore.TryLoadServer(first.LocalPath, out _) &&

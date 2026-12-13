@@ -2707,6 +2707,8 @@ internal static class KRotUserAdmin
             NvpProfileStore.AddCredential(serverProfilePath, credential);
         else
             await AddRemoteCredentialAsync(serverProfilePath, credential, sshHost, sshUser, sshPassword, log);
+        clientConfig.Tunnel.Cidr = serverProfile.Tunnel.Cidr;
+        clientConfig.Tunnel.ServerIp = serverProfile.Tunnel.ServerIp;
         var key = BuildConnectionKey(clientConfig, credential);
         File.WriteAllText(Path.Combine(Path.GetDirectoryName(serverProfilePath) ?? NoraAppState.DataRoot, credential.Id + ".connection.key"), key);
         log("Created KRot user " + credential.Name + " (" + credential.Id + ")");
@@ -2739,6 +2741,8 @@ internal static class KRotUserAdmin
         if (credential is null)
             throw new InvalidOperationException("Credential key was not found locally.");
         var clientConfig = NvpConfig.Load(clientProfilePath);
+        clientConfig.Tunnel.Cidr = serverProfile.Tunnel.Cidr;
+        clientConfig.Tunnel.ServerIp = serverProfile.Tunnel.ServerIp;
         var key = BuildConnectionKey(clientConfig, credential);
         File.WriteAllText(keyPath, key);
         return key;
@@ -2834,19 +2838,7 @@ internal static class KRotUserAdmin
                 used.Add(credential.ClientIp.Trim());
         }
 
-        var cidr = serverProfile.Tunnel.Cidr;
-        var slash = cidr.IndexOf('/');
-        var baseIp = slash > 0 ? cidr[..slash] : "10.66.0.0";
-        var octets = baseIp.Split('.');
-        var prefix = octets.Length == 4 ? $"{octets[0]}.{octets[1]}.{octets[2]}." : "10.66.0.";
-        for (var last = 10; last <= 250; last++)
-        {
-            var candidate = prefix + last;
-            if (!used.Contains(candidate))
-                return candidate;
-        }
-
-        throw new InvalidOperationException("No free KRot client IP addresses remain in " + serverProfile.Tunnel.Cidr);
+        return NvpAddressPool.For(serverProfile.Tunnel).Allocate(used);
     }
 
     private static async Task UploadServerProfileAsync(string serverProfilePath, string sshHost, string sshUser, string sshPassword, Action<string> log)

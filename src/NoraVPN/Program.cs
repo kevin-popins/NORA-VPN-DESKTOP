@@ -25,6 +25,8 @@ internal static class Program
     [STAThread]
     public static int Main(string[] args)
     {
+        if (args is ["krot-management-selftest"])
+            return NvpQuotaTests.Run(Console.Out);
         if (args is ["users-sync", var serverProfile])
             return NvpProfileStore.SyncUsers(serverProfile, Console.In, Console.Out);
 #if WINDOWS
@@ -474,7 +476,8 @@ internal static class Program
             Console.WriteLine("  nvp xray-diag <subscription-server.json> [result.log]");
             Console.WriteLine("  nvp user-add <server-profile.json> <credential.json>");
             Console.WriteLine("  nvp user-disable <server-profile.json> <credential-id>");
-            Console.WriteLine("  nvp users-sync <server-profile.json>  (read managed snapshot from stdin)");
+            Console.WriteLine("  nvp users-sync <server-profile.json>  (read managed snapshot or stats request from stdin)");
+            Console.WriteLine("  nvp krot-management-selftest");
             Console.WriteLine("  nvp errors");
             Console.WriteLine("  nvp error-selftest");
             Console.WriteLine("  nvp crypt5-selftest");
@@ -1050,6 +1053,8 @@ internal sealed class NvpConfig
     public string? PanelOwner { get; set; }
     [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingDefault)]
     public long PanelRevision { get; set; }
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public Dictionary<string, NvpQuotaPolicy>? PanelQuotas { get; set; }
     public List<NvpServerEntry> Servers { get; set; } = [];
     public NvpTunnelConfig Tunnel { get; set; } = new();
     public string TransportProfile { get; set; } = "tcp_emergency_morph_v1";
@@ -1116,6 +1121,8 @@ internal sealed class NvpCredential
     public string CreatedAt { get; set; } = "";
     [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
     public DateTimeOffset? ExpiresAt { get; set; }
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public string? UserId { get; set; }
     [JsonExtensionData]
     public Dictionary<string, JsonElement>? ExtraFields { get; set; }
     public string LastOnlineAt { get; set; } = "";
@@ -1133,6 +1140,9 @@ internal static partial class NvpProfileStore
         _ = Convert.FromBase64String(credential.Key);
         Mutate(profilePath, config =>
         {
+            if (credential.UserId is not null || !NvpAddressPool.For(config.Tunnel).IsHost(credential.ClientIp) ||
+                credential.ClientIp == config.Tunnel.ServerIp || credential.Id == config.CredentialId)
+                throw new InvalidOperationException("Invalid KRot credential or tunnel address.");
             if (config.Credentials.Any(x => string.Equals(x.Id, credential.Id, StringComparison.Ordinal)))
                 throw new InvalidOperationException("Credential id already exists.");
             if (config.Credentials.Any(x => x.Enabled && string.Equals(x.Name, credential.Name, StringComparison.OrdinalIgnoreCase)))
@@ -1299,6 +1309,8 @@ internal static class NvpProfileLinter
         }
         if (config.Tunnel.Dns.Count == 0)
             lines.Add("ERROR dns: no DNS servers configured for full tunnel");
+        try { _ = NvpAddressPool.For(config.Tunnel); }
+        catch (InvalidDataException ex) { lines.Add("ERROR tunnel: " + ex.Message); }
         if (config.Tunnel.ClientIp == config.Tunnel.ServerIp)
             lines.Add("ERROR tunnel: client_ip and server_ip must differ");
         if (!config.Security.KeyUpdateEnabled)
@@ -1333,6 +1345,10 @@ internal static class NvpProfileLinter
 
 internal sealed class NvpServer(NvpConfig config)
 {
+    private readonly NvpQuotaLedger _quota = new(config.SourcePath, config.PanelOwner ?? "");
+    private readonly object _profileLock = new();
+    private NvpConfig? _cached;
+    private DateTime _cachedStamp;
     private readonly object _statsLock = new();
     private readonly object _sessionsLock = new();
     private readonly Dictionary<string, NvpServerSession> _sessionsByRelayIp = new(StringComparer.Ordinal);
@@ -1344,6 +1360,8 @@ internal sealed class NvpServer(NvpConfig config)
         if (!OperatingSystem.IsLinux())
             throw new PlatformNotSupportedException("Server mode is intended for Linux");
 
+        // Persist the precise last checkpoint on a normal service shutdown.
+        AppDomain.CurrentDomain.ProcessExit += (_, _) => _quota.Flush();
         Console.WriteLine("[server] preparing tun/nat");
         using var tun = LinuxTun.Open(config.Tunnel.LinuxInterfaceName);
         LinuxNet.ConfigureServer(config);
@@ -1353,6 +1371,7 @@ internal sealed class NvpServer(NvpConfig config)
         _ = Task.Run(() => RouteTunToSessionsAsync(tun));
         _ = Task.Run(RefreshRevokedSessionsAsync);
         _ = Task.Run(KeepaliveSessionsAsync);
+        _ = Task.Run(CheckpointTrafficAsync);
         Console.WriteLine($"[server] listening on 0.0.0.0:{config.ListenPort}");
 
         while (true)
@@ -1395,11 +1414,26 @@ internal sealed class NvpServer(NvpConfig config)
         }
 
         NvpResumePlan? resumePlan = null;
-        var outcome = await NvpHandshake.AcceptAsync(coverStream, runtimeConfig, request =>
+        NvpHandshakeOutcome outcome;
+        try
         {
-            resumePlan = PrepareResumePlan(request.Credential, request.ClientCapabilities, runtimeConfig);
-            return NvpHandshake.BuildServerCapabilities(runtimeConfig, request.ClientCapabilities, resumePlan.Ticket, resumePlan.Resumed);
-        });
+            outcome = await NvpHandshake.AcceptAsync(coverStream, runtimeConfig, request =>
+            {
+                resumePlan = PrepareResumePlan(request.Credential, request.ClientCapabilities, runtimeConfig);
+                return NvpHandshake.BuildServerCapabilities(runtimeConfig, request.ClientCapabilities, resumePlan.Ticket, resumePlan.Resumed);
+            }, credential =>
+            {
+                var latest = LoadRuntimeConfig();
+                if (!ReferenceEquals(latest, runtimeConfig) && !latest.ActiveCredentials().Any(c => c.Id == credential.Id &&
+                    c.Key == credential.Key && c.ClientIp == credential.ClientIp && c.UserId == credential.UserId)) return false;
+                return _quota.Admit(credential);
+            });
+        }
+        catch
+        {
+            if (resumePlan is { Resumed: false }) RemoveSession(resumePlan.Session);
+            throw;
+        }
         var accepted = outcome.Accepted;
         if (accepted is null)
         {
@@ -1410,6 +1444,7 @@ internal sealed class NvpServer(NvpConfig config)
         var secure = accepted.Secure;
         var credential = accepted.Credential;
         var clientIp = CredentialClientIp(credential, runtimeConfig);
+        var broadcast = NvpAddressPool.For(runtimeConfig.Tunnel).Broadcast;
 
         Console.WriteLine("[server] nvp session established for " + credential.Id + " client_ip=" + clientIp);
         using var cts = new CancellationTokenSource();
@@ -1418,7 +1453,7 @@ internal sealed class NvpServer(NvpConfig config)
         long relayToTunDrops = 0;
         var session = await AttachSessionAsync(resumePlan ?? PrepareResumePlan(credential, accepted.ClientCapabilities, runtimeConfig), secure, cts);
         var gracefulClose = false;
-        PersistCredentialStats(credential.Id, 0, 0, onlineNow: true);
+        if (credential.UserId is null) PersistCredentialStats(credential.Id, 0, 0, onlineNow: true);
 
         try
         {
@@ -1427,16 +1462,21 @@ internal sealed class NvpServer(NvpConfig config)
                 var frame = await secure.ReadFrameAsync(cts.Token);
                 if (frame.Type == NvpFrameType.Packet)
                 {
-                    if (!NvpPacketTrace.IsRoutableIpv4From(frame.Payload.Span, clientIp))
+                    if (!NvpPacketTrace.IsRoutableIpv4From(frame.Payload.Span, clientIp, broadcast))
                     {
                         var drops = Interlocked.Increment(ref relayToTunDrops);
                         if (NvpPacketTrace.ShouldLog(drops))
                             Console.WriteLine($"[server] drop relay->tun #{drops} {frame.Payload.Length}b {NvpPacketTrace.Describe(frame.Payload.Span)}");
                         continue;
                     }
+                    if (!_quota.Admit(credential, up: frame.Payload.Length))
+                    {
+                        gracefulClose = true;
+                        break;
+                    }
                     var count = Interlocked.Increment(ref relayToTunPackets);
                     Interlocked.Add(ref relayToTunBytes, frame.Payload.Length);
-                    PersistCredentialStats(credential.Id, frame.Payload.Length, 0, onlineNow: true, throttle: true);
+                    if (credential.UserId is null) PersistCredentialStats(credential.Id, frame.Payload.Length, 0, onlineNow: true, throttle: true);
                     if (NvpPacketTrace.ShouldLog(count))
                         Console.WriteLine($"[server] relay->tun #{count} {frame.Payload.Length}b {NvpPacketTrace.Describe(frame.Payload.Span)}");
                     var toTun = frame.Payload.ToArray();
@@ -1460,7 +1500,8 @@ internal sealed class NvpServer(NvpConfig config)
         {
             cts.Cancel();
             var retained = DetachSession(session, cts, preserveForResume: !gracefulClose);
-            PersistCredentialStats(credential.Id, 0, 0, onlineNow: false);
+            if (credential.UserId is { } account) _quota.Flush(account);
+            else PersistCredentialStats(credential.Id, 0, 0, onlineNow: false);
             tlsStream?.Dispose();
             Console.WriteLine($"[server] nvp transport closed; retained={retained}; relay->tun={relayToTunPackets}/{relayToTunBytes}b tun->relay={session.TunToRelayPackets}/{session.TunToRelayBytes}b drops={relayToTunDrops}/{session.TunToRelayDrops}");
         }
@@ -1487,7 +1528,7 @@ internal sealed class NvpServer(NvpConfig config)
                 if (!string.Equals(session.RelayClientIp, session.WireClientIp, StringComparison.Ordinal))
                     NvpPacketTrace.RewriteIpv4Destination(toRelay, session.WireClientIp);
                 NvpPacketTrace.RepairIpv4Checksums(toRelay);
-                await session.SendPacketAsync(toRelay, delta => PersistCredentialStats(session.CredentialId, 0, delta, onlineNow: true, throttle: true));
+                await session.SendPacketAsync(toRelay, delta => ChargeDownlink(session, delta));
             }
             catch (Exception ex)
             {
@@ -1497,13 +1538,39 @@ internal sealed class NvpServer(NvpConfig config)
         }
     }
 
+    private async Task CheckpointTrafficAsync()
+    {
+        using var timer = new PeriodicTimer(TimeSpan.FromSeconds(2));
+        while (await timer.WaitForNextTickAsync()) _quota.Flush();
+    }
+
+    private bool ChargeDownlink(NvpServerSession session, int size)
+    {
+        if (!_quota.Admit(session.Credential, down: size)) return false;
+        if (session.Credential.UserId is null)
+            PersistCredentialStats(session.CredentialId, 0, size, onlineNow: true, throttle: true);
+        return true;
+    }
+
     private NvpConfig LoadRuntimeConfig()
     {
         if (string.IsNullOrWhiteSpace(config.SourcePath))
             return config;
         try
         {
-            return NvpConfig.Load(config.SourcePath);
+            lock (_profileLock)
+            {
+                var stamp = File.GetLastWriteTimeUtc(config.SourcePath);
+                if (_cached is not null && stamp == _cachedStamp) return _cached;
+                var current = NvpConfig.Load(config.SourcePath);
+                if (config.PanelOwner != current.PanelOwner || config.Tunnel.Cidr != current.Tunnel.Cidr ||
+                    config.Tunnel.ServerIp != current.Tunnel.ServerIp || config.Tunnel.ClientIp != current.Tunnel.ClientIp)
+                    throw new InvalidDataException("Tunnel subnet changes require a restart.");
+                if (current.PanelOwner is not null) _quota.Update(current);
+                _cached = current;
+                _cachedStamp = stamp;
+                return current;
+            }
         }
         catch (Exception ex)
         {
@@ -1535,7 +1602,7 @@ internal sealed class NvpServer(NvpConfig config)
             var relayClientIp = AllocateRelayClientIp(wireClientIp, runtimeConfig);
             var newSessionId = Convert.ToHexString(RandomNumberGenerator.GetBytes(16)).ToLowerInvariant();
             var ticket = resumable ? NvpResumeTickets.Issue(credential, newSessionId, DateTimeOffset.UtcNow.AddHours(12)) : "";
-            var session = new NvpServerSession(credential.Id, credential.Key, wireClientIp, relayClientIp, newSessionId, ticket, resumable);
+            var session = new NvpServerSession(credential, wireClientIp, relayClientIp, newSessionId, ticket, resumable);
             _sessionsByRelayIp[relayClientIp] = session;
             if (resumable)
                 _sessionsById[newSessionId] = session;
@@ -1548,7 +1615,7 @@ internal sealed class NvpServer(NvpConfig config)
     {
         var previous = plan.Session.Attach(secure, cts);
         previous?.Cancel();
-        await plan.Session.FlushResumeBacklogAsync(delta => PersistCredentialStats(plan.Session.CredentialId, 0, delta, onlineNow: true, throttle: true));
+        await plan.Session.FlushResumeBacklogAsync(delta => ChargeDownlink(plan.Session, delta));
         return plan.Session;
     }
 
@@ -1578,6 +1645,9 @@ internal sealed class NvpServer(NvpConfig config)
 
     private string AllocateRelayClientIp(string preferred, NvpConfig runtimeConfig)
     {
+        var pool = NvpAddressPool.For(runtimeConfig.Tunnel);
+        if (!pool.IsHost(preferred) || preferred == runtimeConfig.Tunnel.ServerIp)
+            throw new InvalidDataException("Invalid KRot relay address.");
         if (!_sessionsByRelayIp.ContainsKey(preferred))
             return preferred;
 
@@ -1589,18 +1659,7 @@ internal sealed class NvpServer(NvpConfig config)
         foreach (var credential in runtimeConfig.ActiveCredentials())
             reserved.Add(CredentialClientIp(credential, runtimeConfig));
 
-        var cidr = runtimeConfig.Tunnel.Cidr;
-        var slash = cidr.IndexOf('/');
-        var baseIp = slash > 0 ? cidr[..slash] : "10.66.0.0";
-        var octets = baseIp.Split('.');
-        var prefix = octets.Length == 4 ? $"{octets[0]}.{octets[1]}.{octets[2]}." : "10.66.0.";
-        for (var last = 10; last <= 250; last++)
-        {
-            var candidate = prefix + last;
-            if (!reserved.Contains(candidate) && !_sessionsByRelayIp.ContainsKey(candidate))
-                return candidate;
-        }
-        throw new InvalidOperationException("No free relay client IP addresses remain in " + runtimeConfig.Tunnel.Cidr);
+        return pool.Allocate(reserved, _sessionsByRelayIp.ContainsKey);
     }
 
     private async Task RefreshRevokedSessionsAsync()
@@ -1624,7 +1683,7 @@ internal sealed class NvpServer(NvpConfig config)
             {
                 revoked = _sessionsByRelayIp.Values.Where(session =>
                     !enabled.TryGetValue(session.CredentialId, out var current) ||
-                    !session.Matches(current, CredentialClientIp(current, config))).Distinct().ToList();
+                    !session.Matches(current, CredentialClientIp(current, config)) || !_quota.Available(current)).Distinct().ToList();
                 expired = _sessionsByRelayIp.Values.Where(session => session.IsExpired(DateTimeOffset.UtcNow)).Distinct().ToList();
             }
             foreach (var session in revoked)
@@ -1632,7 +1691,8 @@ internal sealed class NvpServer(NvpConfig config)
                 Console.WriteLine("[server] revoking disabled credential session " + session.CredentialId);
                 session.Stop();
                 RemoveSession(session);
-                PersistCredentialStats(session.CredentialId, 0, 0, onlineNow: false);
+                if (session.Credential.UserId is { } account) _quota.Flush(account);
+                else PersistCredentialStats(session.CredentialId, 0, 0, onlineNow: false);
             }
             foreach (var session in expired)
             {
@@ -1664,7 +1724,7 @@ internal sealed class NvpServer(NvpConfig config)
         }
     }
 
-    private sealed class NvpServerSession(string credentialId, string credentialKey, string wireClientIp, string relayClientIp, string sessionId, string resumeTicket, bool resumable)
+    private sealed class NvpServerSession(NvpCredential credential, string wireClientIp, string relayClientIp, string sessionId, string resumeTicket, bool resumable)
     {
         private const int MaxResumeBacklogBytes = 512 * 1024;
         private readonly object _transportLock = new();
@@ -1675,10 +1735,12 @@ internal sealed class NvpServer(NvpConfig config)
         private DateTimeOffset _lastPongAt = DateTimeOffset.UtcNow;
         private DateTimeOffset _nextPingAt = DateTimeOffset.UtcNow.AddSeconds(Random.Shared.Next(18, 33));
         private int _resumeBacklogBytes;
-        public string CredentialId { get; } = credentialId;
+        public NvpCredential Credential { get; } = credential;
+        public string CredentialId => Credential.Id;
         public string WireClientIp { get; } = wireClientIp;
         public bool Matches(NvpCredential current, string ip)
-            => current.Key == credentialKey && WireClientIp == ip;
+            => current.Key == Credential.Key && current.UserId == Credential.UserId &&
+               current.ExpiresAt == Credential.ExpiresAt && WireClientIp == ip;
         public string RelayClientIp { get; } = relayClientIp;
         public string SessionId { get; } = sessionId;
         public string ResumeTicket { get; } = resumeTicket;
@@ -1783,7 +1845,7 @@ internal sealed class NvpServer(NvpConfig config)
             }
         }
 
-        public async Task FlushResumeBacklogAsync(Action<long> persistDownlink)
+        public async Task FlushResumeBacklogAsync(Func<int, bool> persistDownlink)
         {
             List<byte[]> pending;
             lock (_transportLock)
@@ -1798,7 +1860,7 @@ internal sealed class NvpServer(NvpConfig config)
                 await SendPacketAsync(packet, persistDownlink);
         }
 
-        public async Task SendPacketAsync(byte[] packet, Action<long> persistDownlink)
+        public async Task SendPacketAsync(byte[] packet, Func<int, bool> persistDownlink)
         {
             NvpSecureStream? secure;
             CancellationToken token;
@@ -1814,9 +1876,13 @@ internal sealed class NvpServer(NvpConfig config)
             }
             try
             {
+                if (!persistDownlink(packet.Length))
+                {
+                    Stop();
+                    return;
+                }
                 var count = Interlocked.Increment(ref TunToRelayPackets);
                 Interlocked.Add(ref TunToRelayBytes, packet.Length);
-                persistDownlink(packet.Length);
                 if (NvpPacketTrace.ShouldLog(count))
                     Console.WriteLine($"[server] tun->relay #{count} {packet.Length}b {NvpPacketTrace.Describe(packet)} client_ip={RelayClientIp}");
                 await secure.WriteFrameAsync(NvpFrameType.Packet, packet, token);
@@ -1856,7 +1922,7 @@ internal sealed class NvpServer(NvpConfig config)
 
     private void PersistCredentialStats(string credentialId, long uplinkDelta, long downlinkDelta, bool onlineNow, bool throttle = false)
     {
-        if (string.IsNullOrWhiteSpace(config.SourcePath))
+        if (string.IsNullOrWhiteSpace(config.SourcePath) || credentialId == config.CredentialId)
             return;
         var now = DateTimeOffset.UtcNow;
         lock (_statsLock)
@@ -2042,6 +2108,7 @@ internal sealed class NvpLinuxClientSession(NvpConfig config, Action<string>? lo
             throw new InvalidOperationException(routeStatus.Details);
         Log("Linux TUN, DNS and full-tunnel routes verified: " + routeStatus.Details);
 
+        var broadcast = NvpAddressPool.For(config.Tunnel).Broadcast;
         _uplink = Task.Run(async () =>
         {
             var buffer = new byte[65535];
@@ -2052,7 +2119,7 @@ internal sealed class NvpLinuxClientSession(NvpConfig config, Action<string>? lo
                     var len = await _tun.ReadPacketAsync(buffer, _cts.Token);
                     if (len <= 0)
                         continue;
-                    if (!NvpPacketTrace.IsRoutableIpv4From(buffer.AsSpan(0, len), config.Tunnel.ClientIp))
+                    if (!NvpPacketTrace.IsRoutableIpv4From(buffer.AsSpan(0, len), config.Tunnel.ClientIp, broadcast))
                     {
                         Log($"drop tun->relay {len}b {NvpPacketTrace.Describe(buffer.AsSpan(0, len))}");
                         continue;
@@ -2351,6 +2418,7 @@ internal sealed class NvpClientSession(NvpConfig config, Action<string>? log = n
         if (!routeStatus.Success)
             throw new NoraAppException("NORA-KRT-3005", routeStatus.Details);
         Log((selectiveMode ? "Selective KRot interface verified: " : "Wintun adapter, DNS and full-tunnel routes verified: ") + routeStatus.Details);
+        var broadcast = NvpAddressPool.For(config.Tunnel).Broadcast;
         _uplink = Task.Run(async () =>
         {
             try
@@ -2360,7 +2428,7 @@ internal sealed class NvpClientSession(NvpConfig config, Action<string>? log = n
                     var packet = await _tun.ReadPacketAsync(_cts.Token);
                     if (packet.Length > 0)
                     {
-                        if (!NvpPacketTrace.IsRoutableIpv4From(packet.Span, config.Tunnel.ClientIp))
+                        if (!NvpPacketTrace.IsRoutableIpv4From(packet.Span, config.Tunnel.ClientIp, broadcast))
                         {
                             Log($"drop tun->relay {packet.Length}b {NvpPacketTrace.Describe(packet.Span)}");
                             continue;
@@ -3041,7 +3109,8 @@ internal static class NvpHandshake
             resume.Accepted);
     }
 
-    public static async Task<NvpHandshakeOutcome> AcceptAsync(Stream stream, NvpConfig config, Func<NvpHandshakeRequest, byte[]>? serverCapabilities = null)
+    public static async Task<NvpHandshakeOutcome> AcceptAsync(Stream stream, NvpConfig config, Func<NvpHandshakeRequest, byte[]>? serverCapabilities = null,
+        Func<NvpCredential, bool>? authorize = null)
     {
         var request = await ReadHttpRequestAsync(stream);
         if (request.Body.Length == 0)
@@ -3052,6 +3121,7 @@ internal static class NvpHandshake
         try
         {
             parsed = ParseClientHello(request.Body, config, out credential);
+            if (authorize is not null && !authorize(credential)) return NvpHandshakeOutcome.Cover(request);
         }
         catch
         {
@@ -3662,8 +3732,8 @@ internal static class NvpPacketTrace
     public static bool IsRoutableIpv4(ReadOnlySpan<byte> packet)
         => IsIpv4(packet) && IsRoutableDestination(packet);
 
-    public static bool IsRoutableIpv4From(ReadOnlySpan<byte> packet, string source)
-        => IsIpv4From(packet, source) && IsRoutableDestination(packet);
+    public static bool IsRoutableIpv4From(ReadOnlySpan<byte> packet, string source, uint broadcast)
+        => IsIpv4From(packet, source) && IsRoutableDestination(packet) && BinaryPrimitives.ReadUInt32BigEndian(packet[16..]) != broadcast;
 
     public static bool IsIpv4From(ReadOnlySpan<byte> packet, string source)
         => IsIpv4AddressMatch(packet, source, offset: 12);
@@ -3825,17 +3895,7 @@ internal static class NvpPacketTrace
     {
         if (!IsIpv4(packet) || packet.Length < 20)
             return false;
-        var a = packet[16];
-        var b = packet[17];
-        var c = packet[18];
-        var d = packet[19];
-        if (a >= 224)
-            return false;
-        if (a == 255 && b == 255 && c == 255 && d == 255)
-            return false;
-        if (a == 10 && b == 66 && c == 0 && d == 255)
-            return false;
-        return true;
+        return packet[16] < 224;
     }
 
     private static string DescribeIpv4(ReadOnlySpan<byte> packet)
@@ -4443,7 +4503,7 @@ internal static class LinuxNet
     public static void ConfigureServer(NvpConfig config)
     {
         var externalInterface = GetDefaultRouteInterface();
-        Run("ip", $"addr replace {config.Tunnel.ServerIp}/24 dev {config.Tunnel.LinuxInterfaceName}");
+        Run("ip", $"addr replace {config.Tunnel.ServerIp}/{NvpAddressPool.For(config.Tunnel).PrefixLength} dev {config.Tunnel.LinuxInterfaceName}");
         Run("ip", $"link set dev {config.Tunnel.LinuxInterfaceName} up mtu 1400");
         Run("sysctl", "-w net.ipv4.ip_forward=1");
         Run("sysctl", "-w net.ipv4.conf.all.rp_filter=0");
@@ -4470,7 +4530,7 @@ internal static class LinuxNet
     public static void ConfigureClient(NvpConfig config, string serverAddress)
     {
         var snapshot = GetDefaultRouteSnapshot();
-        Run("ip", $"addr replace {config.Tunnel.ClientIp}/24 dev {config.Tunnel.LinuxInterfaceName}");
+        Run("ip", $"addr replace {config.Tunnel.ClientIp}/{NvpAddressPool.For(config.Tunnel).PrefixLength} dev {config.Tunnel.LinuxInterfaceName}");
         Run("ip", $"link set dev {config.Tunnel.LinuxInterfaceName} up mtu 1400");
         Run("sysctl", $"-w net.ipv6.conf.{config.Tunnel.LinuxInterfaceName}.disable_ipv6=1", throwOnError: false);
         Run("ip", $"route replace {serverAddress}/32 via {snapshot.Gateway} dev {snapshot.Interface}");
@@ -4763,7 +4823,7 @@ internal static class WindowsNet
     public static void ConfigureClient(NvpConfig config, string serverAddress, int tunIndex)
     {
         var snapshot = GetSnapshot(config, tunIndex);
-        var mask = CidrToMask(24);
+        var mask = CidrToMask(NvpAddressPool.For(config.Tunnel).PrefixLength);
 
         Run("netsh.exe", $"interface ipv4 set address name={tunIndex} static {config.Tunnel.ClientIp} {mask} none", timeoutMs: 20000);
         Run("netsh.exe", $"interface ipv4 set interface {tunIndex} metric=1", timeoutMs: 15000);
@@ -4790,7 +4850,7 @@ internal static class WindowsNet
     public static void ConfigureSelective(NvpConfig config, string serverAddress, int tunIndex)
     {
         var snapshot = GetSnapshot(config, tunIndex);
-        var mask = CidrToMask(24);
+        var mask = CidrToMask(NvpAddressPool.For(config.Tunnel).PrefixLength);
 
         Run("netsh.exe", $"interface ipv4 set address name={tunIndex} static {config.Tunnel.ClientIp} {mask} none", timeoutMs: 20000);
         Run("netsh.exe", $"interface ipv4 set interface {tunIndex} metric=9000", timeoutMs: 15000);
@@ -5013,7 +5073,7 @@ internal static class WindowsNet
             && compact.Contains(tunIndex.ToString(CultureInfo.InvariantCulture), StringComparison.Ordinal);
     }
 
-    private static string CidrToMask(int prefixLength)
+    internal static string CidrToMask(int prefixLength)
     {
         var mask = prefixLength == 0 ? 0u : uint.MaxValue << (32 - prefixLength);
         return string.Join('.', new[] { (mask >> 24) & 255, (mask >> 16) & 255, (mask >> 8) & 255, mask & 255 });
