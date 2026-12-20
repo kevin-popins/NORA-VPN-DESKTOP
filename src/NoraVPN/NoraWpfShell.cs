@@ -6167,9 +6167,9 @@ internal sealed partial class NoraWpfWindow : Window
     {
         var dialog = new Microsoft.Win32.SaveFileDialog
         {
-            Title = "Export logs", Filter = "Text journal (*.txt)|*.txt", DefaultExt = ".txt",
+            Title = "Export logs", Filter = "ZIP archive (*.zip)|*.zip|Text journal (*.txt)|*.txt", DefaultExt = ".zip",
             AddExtension = true, OverwritePrompt = true,
-            FileName = $"NORA-Windows-logs-{DateTime.Now:yyyyMMdd-HHmmss}.txt"
+            FileName = $"NORA-Windows-logs-{DateTime.Now:yyyyMMdd-HHmmss}.zip"
         };
         if (dialog.ShowDialog(this) != true) return;
         try
@@ -6179,7 +6179,7 @@ internal sealed partial class NoraWpfWindow : Window
             var saved = await Task.Run(() =>
             {
                 if (_runLog is not null) return _runLog.TryExportTo(dialog.FileName, report);
-                File.WriteAllText(dialog.FileName, fallback, new UTF8Encoding(false));
+                NoraLogStore.WriteExportPayload(dialog.FileName, fallback, Path.GetExtension(dialog.FileName).Equals(".zip", StringComparison.OrdinalIgnoreCase));
                 return true;
             });
             ShowToast(saved ? "Logs exported" : "Export unavailable",

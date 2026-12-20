@@ -178,7 +178,7 @@ internal sealed class NoraLogStore
             var parent = Path.GetDirectoryName(target);
             if (parent is null || !Directory.Exists(parent)) return false;
             temporary = Path.Combine(parent, ".nora-export-" + Guid.NewGuid().ToString("N") + ".tmp");
-            File.WriteAllText(temporary, ReadAllSafeExport(additionalReport), Utf8);
+            WriteExportPayload(temporary, ReadAllSafeExport(additionalReport), Path.GetExtension(target).Equals(".zip", StringComparison.OrdinalIgnoreCase));
             File.Move(temporary, target, overwrite: true);
             return true;
         }
@@ -199,6 +199,20 @@ internal sealed class NoraLogStore
             }
             catch (Exception exception) when (IsFileFailure(exception)) { return false; }
         }
+    }
+
+    internal static void WriteExportPayload(string path, string sanitizedText, bool zip)
+    {
+        if (!zip)
+        {
+            File.WriteAllText(path, sanitizedText, Utf8);
+            return;
+        }
+        using var file = new FileStream(path, FileMode.Create, FileAccess.Write, FileShare.None);
+        using var archive = new System.IO.Compression.ZipArchive(file, System.IO.Compression.ZipArchiveMode.Create);
+        var entry = archive.CreateEntry("nora-journal.txt", System.IO.Compression.CompressionLevel.Optimal);
+        using var writer = new StreamWriter(entry.Open(), Utf8);
+        writer.Write(sanitizedText);
     }
 
     internal static string Sanitize(string? value)

@@ -79,6 +79,16 @@ internal static class NoraLogStoreSelfTests
             Require(!safety.ReadRecent().Any(line => line.Contains("late-protection.example.test", StringComparison.Ordinal)), "hydrated view also applies current protection");
             var exportPath = Path.Combine(root, "safe-export.txt");
             Require(safety.TryExportTo(exportPath, unsafeLine) && File.ReadAllText(exportPath).Contains("NORA VPN", StringComparison.Ordinal), "safe export writes a readable text artifact");
+            var zipPath = Path.Combine(root, "safe-export.zip");
+            Require(safety.TryExportTo(zipPath, unsafeLine), "safe ZIP export succeeds");
+            using (var zip = System.IO.Compression.ZipFile.OpenRead(zipPath))
+            {
+                Require(zip.Entries.Count == 1 && zip.Entries[0].FullName == "nora-journal.txt", "ZIP contains only the sanitized journal");
+                using var reader = new StreamReader(zip.Entries[0].Open(), Encoding.UTF8);
+                var journal = reader.ReadToEnd();
+                Require(journal.Contains("NORA VPN", StringComparison.Ordinal) && secrets.All(secret => !journal.Contains(secret, StringComparison.Ordinal)) &&
+                    !journal.Contains("late-protection.example.test", StringComparison.Ordinal), "ZIP reuses the bounded redacted export");
+            }
             Require(!safety.TryExportTo(Path.Combine(safety.DirectoryPath, "nora.log")), "export cannot overwrite journal state");
             output.WriteLine("PASS: sanitization before persistence and again at view/export time");
 
