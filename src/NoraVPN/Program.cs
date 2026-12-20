@@ -27,6 +27,8 @@ internal static class Program
     {
         if (args is ["krot-management-selftest"])
             return NvpQuotaTests.Run(Console.Out);
+        if (args is ["client-recovery-selftest"])
+            return NvpClientRecoverySelfTests.Run(Console.Out);
         if (args is ["users-sync", var serverProfile])
             return NvpProfileStore.SyncUsers(serverProfile, Console.In, Console.Out);
 #if WINDOWS
@@ -35,6 +37,12 @@ internal static class Program
 
         if (args.Length == 1 && args[0].Equals("krot-subscription-selftest", StringComparison.OrdinalIgnoreCase))
             return NoraKrotSubscriptionTests.Run(Console.Out);
+        if (args is ["subscription-routing-selftest"])
+            return NoraSubscriptionRoutingTests.Run(Console.Out);
+        if (args is ["krot-subscription-config-check"])
+            return NoraKrotSubscriptionTests.Run(Console.Out, validateCoreSyntax: true);
+        if (args is ["discord-routing-config-check"])
+            return NoraDiscordRouting.RunSelfTest(Console.Out, validateCoreSyntax: true);
 
         if (args.Length == 1 && args[0].Equals("technical-row-selftest", StringComparison.OrdinalIgnoreCase))
             return NoraTechnicalRowSelfTests.RunSelfTest(Console.Out);
@@ -322,7 +330,7 @@ internal static class Program
         if (args.Length == 1 && args[0].Equals("run-log-selftest", StringComparison.OrdinalIgnoreCase))
         {
 #if WINDOWS
-            return NoraRunLog.RunSelfTest(Console.Out);
+            return NoraLogStoreSelfTests.Run(Console.Out);
 #else
             Console.Error.WriteLine("Desktop run-log diagnostics are available only on Windows.");
             return 2;
@@ -2343,6 +2351,79 @@ internal sealed class NvpLinuxClientSession(NvpConfig config, Action<string>? lo
     private void Log(string message) => log?.Invoke(message);
 }
 
+internal static class NvpClientRecovery
+{
+    internal static async Task<T> OpenBoundedAsync<T>(Func<CancellationToken, Task<T>> open, CancellationToken cancellationToken,
+        TimeSpan? timeout = null)
+    {
+        using var bounded = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+        bounded.CancelAfter(timeout ?? TimeSpan.FromSeconds(15));
+        bounded.Token.ThrowIfCancellationRequested();
+        return await open(bounded.Token).WaitAsync(bounded.Token).ConfigureAwait(false);
+    }
+    // Called only after the established handshake authenticated the channel.
+    // Rejected/expired resume state does not invalidate a fresh authenticated
+    // session. Attaching transport never creates or reconfigures a TUN.
+    internal static bool AttachAuthenticatedChannel<T>(T channel, string? nextTicket, bool resumed,
+        CancellationToken cancellationToken, Action<T, string?> attach)
+    {
+        cancellationToken.ThrowIfCancellationRequested();
+        attach(channel, string.IsNullOrWhiteSpace(nextTicket) ? null : nextTicket);
+        return resumed;
+    }
+
+    internal static bool IsTerminalFailure(Exception error)
+    {
+        if (error is AuthenticationException or CryptographicException or UnauthorizedAccessException or
+            InvalidOperationException or InvalidDataException or FormatException or ArgumentException or NotSupportedException)
+            return true;
+        if (error is AggregateException aggregate && aggregate.InnerExceptions.Any(IsTerminalFailure)) return true;
+        return error.InnerException is { } inner && IsTerminalFailure(inner);
+    }
+
+    internal static async Task<bool> RecoverAsync(Func<CancellationToken, Task> openChannel, Action<string> log,
+        CancellationToken cancellationToken, TimeSpan? recoveryWindow = null, TimeSpan? attemptTimeout = null,
+        Func<TimeSpan, CancellationToken, Task>? delay = null)
+    {
+        using var window = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+        // A transport outage must not remove the existing tunnel merely
+        // because a server resume ticket or an old retry window has expired.
+        if (recoveryWindow is { } limit) window.CancelAfter(limit);
+        var attempt = 0;
+        while (!window.IsCancellationRequested)
+        {
+            attempt++;
+            try
+            {
+                using var bounded = CancellationTokenSource.CreateLinkedTokenSource(window.Token);
+                bounded.CancelAfter(attemptTimeout ?? TimeSpan.FromSeconds(12));
+                await openChannel(bounded.Token).WaitAsync(bounded.Token).ConfigureAwait(false);
+                cancellationToken.ThrowIfCancellationRequested();
+                log($"KRot transport recovered after transport loss (attempt {attempt})");
+                return true;
+            }
+            catch (Exception error) when (!cancellationToken.IsCancellationRequested)
+            {
+                if (IsTerminalFailure(error))
+                {
+                    log("KRot reconnect stopped after authentication or protocol rejection (" + error.GetType().Name + ")");
+                    return false;
+                }
+                if (window.IsCancellationRequested) break;
+                try
+                {
+                    var backoff = TimeSpan.FromMilliseconds(Math.Min(4000L, 250L * attempt));
+                    await (delay is null ? Task.Delay(backoff, window.Token) : delay(backoff, window.Token)).ConfigureAwait(false);
+                }
+                catch (OperationCanceledException) when (!cancellationToken.IsCancellationRequested) { break; }
+            }
+        }
+        cancellationToken.ThrowIfCancellationRequested();
+        log("KRot reconnect window expired");
+        return false;
+    }
+}
+
 internal sealed class NvpClientSession(NvpConfig config, Action<string>? log = null, bool selectiveMode = false) : IAsyncDisposable
 {
     private TcpClient? _tcp;
@@ -2397,7 +2478,7 @@ internal sealed class NvpClientSession(NvpConfig config, Action<string>? log = n
             }
         }
 
-        _secure = await OpenTransportAsync(null, requireResume: false, _cts.Token);
+        _secure = await OpenTransportAsync(null, reconnecting: false, _cts.Token);
         Log("KRot encrypted session established");
 
         Log("Opening Wintun adapter");
@@ -2628,32 +2709,47 @@ internal sealed class NvpClientSession(NvpConfig config, Action<string>? log = n
         Log("Disconnected");
     }
 
-    private async Task<NvpSecureStream> OpenTransportAsync(string? resumeTicket, bool requireResume, CancellationToken ct)
+    private async Task<NvpSecureStream> OpenTransportAsync(string? resumeTicket, bool reconnecting, CancellationToken ct)
     {
         var server = _server ?? throw new InvalidOperationException("KRot server is not selected");
         var tcp = new TcpClient();
         try
         {
-            await tcp.ConnectAsync(server.Address, server.Port, ct);
-            tcp.NoDelay = true;
-            var stream = tcp.GetStream();
-            Log(requireResume ? "Reconnecting TLS cover channel" : "TCP cover channel established");
-            var handshake = await NvpHandshake.ConnectAsync(stream, config, server, resumeTicket).WaitAsync(ct);
-            if (requireResume && !handshake.ResumeAccepted)
-                throw new IOException("Server did not accept the resume ticket");
-            var oldTcp = _tcp;
-            var oldStream = _stream;
-            _tcp = tcp;
-            _stream = stream;
-            _secure = handshake.Secure;
-            _resumeTicket = string.IsNullOrWhiteSpace(handshake.ResumeTicket) ? _resumeTicket : handshake.ResumeTicket;
-            oldStream?.Dispose();
-            oldTcp?.Dispose();
-            return handshake.Secure;
+            return await NvpClientRecovery.OpenBoundedAsync(async boundedToken =>
+            {
+                await tcp.ConnectAsync(server.Address, server.Port, boundedToken);
+                tcp.NoDelay = true;
+                var stream = tcp.GetStream();
+                Log(reconnecting ? "Reconnecting TLS cover channel" : "TCP cover channel established");
+                var handshake = await NvpHandshake.ConnectAsync(stream, config, server, resumeTicket, boundedToken).WaitAsync(boundedToken);
+                boundedToken.ThrowIfCancellationRequested();
+                if (Volatile.Read(ref _stopping) != 0) throw new OperationCanceledException(ct);
+                var oldTcp = _tcp;
+                var oldStream = _stream;
+                var resumed = NvpClientRecovery.AttachAuthenticatedChannel(handshake.Secure, handshake.ResumeTicket, handshake.ResumeAccepted, boundedToken,
+                    (channel, nextTicket) =>
+                    {
+                        _tcp = tcp;
+                        _stream = stream;
+                        _secure = channel;
+                        _resumeTicket = nextTicket;
+                    });
+                oldStream?.Dispose();
+                oldTcp?.Dispose();
+                if (reconnecting && !resumed)
+                    Log("KRot resume state expired; fresh authenticated channel attached to the existing interface");
+                return handshake.Secure;
+            }, ct).ConfigureAwait(false);
         }
         catch
         {
             tcp.Dispose();
+            if (ReferenceEquals(_tcp, tcp))
+            {
+                _tcp = null;
+                _stream = null;
+                _secure = null;
+            }
             throw;
         }
     }
@@ -2670,7 +2766,7 @@ internal sealed class NvpClientSession(NvpConfig config, Action<string>? log = n
 
     private async Task<bool> ResumeTransportAsync(NvpSecureStream failedTransport, CancellationToken ct)
     {
-        if (Volatile.Read(ref _stopping) != 0 || string.IsNullOrWhiteSpace(_resumeTicket))
+        if (Volatile.Read(ref _stopping) != 0)
             return false;
         await _resumeGate.WaitAsync(ct);
         try
@@ -2680,30 +2776,10 @@ internal sealed class NvpClientSession(NvpConfig config, Action<string>? log = n
             _secure = null;
             _stream?.Dispose();
             _tcp?.Dispose();
-            using var window = CancellationTokenSource.CreateLinkedTokenSource(ct);
-            window.CancelAfter(TimeSpan.FromSeconds(85));
-            var attempt = 0;
-            Exception? last = null;
-            while (!window.IsCancellationRequested)
-            {
-                attempt++;
-                try
+            return await NvpClientRecovery.RecoverAsync(async token =>
                 {
-                    using var attemptCts = CancellationTokenSource.CreateLinkedTokenSource(window.Token);
-                    attemptCts.CancelAfter(TimeSpan.FromSeconds(12));
-                    await OpenTransportAsync(_resumeTicket, requireResume: true, attemptCts.Token);
-                    Log($"KRot session resumed after transport loss (attempt {attempt})");
-                    return true;
-                }
-                catch (Exception ex) when (!ct.IsCancellationRequested)
-                {
-                    last = ex;
-                    try { await Task.Delay(TimeSpan.FromMilliseconds(Math.Min(4000, 250 * attempt)), window.Token); }
-                    catch (OperationCanceledException) when (!ct.IsCancellationRequested) { break; }
-                }
-            }
-            Log("KRot resume window expired" + (last is null ? "" : ": " + last.Message));
-            return false;
+                    await OpenTransportAsync(_resumeTicket, reconnecting: true, token).ConfigureAwait(false);
+                }, Log, ct).ConfigureAwait(false);
         }
         finally
         {
@@ -3072,7 +3148,8 @@ internal static class NvpTransports
 
 internal static class NvpHandshake
 {
-    public static async Task<NvpClientHandshake> ConnectAsync(Stream stream, NvpConfig config, NvpServerEntry server, string? resumeTicket = null)
+    public static async Task<NvpClientHandshake> ConnectAsync(Stream stream, NvpConfig config, NvpServerEntry server, string? resumeTicket = null,
+        CancellationToken cancellationToken = default)
     {
         if (NvpTransports.IsTls(config))
         {
@@ -3084,7 +3161,7 @@ internal static class NvpHandshake
                 EnabledSslProtocols = SslProtocols.Tls12 | SslProtocols.Tls13,
                 CertificateRevocationCheckMode = X509RevocationMode.NoCheck,
                 ApplicationProtocols = [SslApplicationProtocol.Http11]
-            });
+            }, cancellationToken);
             stream = tls;
         }
 
@@ -3093,9 +3170,10 @@ internal static class NvpHandshake
         var clientNonce = RandomBytes(16);
         var hello = BuildClientHello(config, clientNonce, clientPublic, resumeTicket);
 
-        await NvpCoverPrelude.WriteClientBootstrapAsync(stream, config, server, hello, CancellationToken.None);
+        await NvpCoverPrelude.WriteClientBootstrapAsync(stream, config, server, hello, cancellationToken);
 
-        using var responseTimeout = new CancellationTokenSource(TimeSpan.FromSeconds(15));
+        using var responseTimeout = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+        responseTimeout.CancelAfter(TimeSpan.FromSeconds(15));
         var parsed = ParseServerHello(await ReadServerHelloAsync(stream, responseTimeout.Token), config, clientNonce);
 
         using var peer = ECDiffieHellman.Create();

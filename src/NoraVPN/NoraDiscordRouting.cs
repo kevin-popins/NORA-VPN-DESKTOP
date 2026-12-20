@@ -344,6 +344,12 @@ internal static class NoraDiscordRouting
 
     public static async Task<string> BuildForSocksAsync(int socksPort, CancellationToken cancellationToken = default)
     {
+        var physical = await FindPhysicalInterfaceNameAsync(cancellationToken).ConfigureAwait(false);
+        return BuildForSocks(socksPort, physical, CreateSessionTunInterfaceName());
+    }
+
+    internal static string BuildForSocks(int socksPort, string physical, string tunInterfaceName)
+    {
         var vpn = new JsonObject
         {
             ["type"] = "socks",
@@ -351,8 +357,7 @@ internal static class NoraDiscordRouting
             ["server"] = "127.0.0.1",
             ["server_port"] = socksPort
         };
-        var physical = await FindPhysicalInterfaceNameAsync(cancellationToken).ConfigureAwait(false);
-        return Build(vpn, physical, CreateSessionTunInterfaceName());
+        return Build(vpn, physical, tunInterfaceName);
     }
 
     public static async Task<string> BuildForInterfaceAsync(
@@ -361,14 +366,19 @@ internal static class NoraDiscordRouting
     {
         if (string.IsNullOrWhiteSpace(interfaceName))
             throw new ArgumentException("The KRot interface name is required.", nameof(interfaceName));
+        var physical = await FindPhysicalInterfaceNameAsync(cancellationToken).ConfigureAwait(false);
+        return BuildForInterface(interfaceName, physical, CreateSessionTunInterfaceName());
+    }
+
+    internal static string BuildForInterface(string interfaceName, string physical, string tunInterfaceName)
+    {
         var vpn = new JsonObject
         {
             ["type"] = "direct",
             ["tag"] = "vpn",
             ["bind_interface"] = interfaceName
         };
-        var physical = await FindPhysicalInterfaceNameAsync(cancellationToken).ConfigureAwait(false);
-        return Build(vpn, physical, CreateSessionTunInterfaceName());
+        return Build(vpn, physical, tunInterfaceName);
     }
 
     private static string Build(JsonObject vpnOutbound, string physical, string tunInterfaceName)
@@ -462,9 +472,9 @@ internal static class NoraDiscordRouting
             throw new NoraAppException(discordMode ? "NORA-DIS-9102" : "NORA-KRT-3005", "Routing configuration was rejected: " + output);
     }
 
-    public static int RunSelfTest(TextWriter output)
+    public static int RunSelfTest(TextWriter output, bool validateCoreSyntax = false)
     {
-        var runtime = Path.Combine(Path.GetTempPath(), "nora-discord-routing-selftest");
+        var runtime = Path.Combine(NoraSelfTestPaths.BaseDirectory, "nora-discord-routing-selftest-" + Guid.NewGuid().ToString("N"));
         var originalDataRoot = Environment.GetEnvironmentVariable("NORA_DATA_ROOT");
         Environment.SetEnvironmentVariable("NORA_DATA_ROOT", Path.Combine(runtime, "data"));
         Directory.CreateDirectory(runtime);
@@ -472,9 +482,9 @@ internal static class NoraDiscordRouting
         var interfacePath = Path.Combine(runtime, "discord-interface.json");
         try
         {
-            var socks = BuildForSocksAsync(20808).GetAwaiter().GetResult();
-            var secondSocks = BuildForSocksAsync(20809).GetAwaiter().GetResult();
-            var bound = BuildForInterfaceAsync("NORA-KRot-Test").GetAwaiter().GetResult();
+            var socks = BuildForSocks(20808, "Physical fixture", CreateSessionTunInterfaceName());
+            var secondSocks = BuildForSocks(20809, "Physical fixture", CreateSessionTunInterfaceName());
+            var bound = BuildForInterface("NORA-KRot-Test", "Physical fixture", CreateSessionTunInterfaceName());
             File.WriteAllText(socksPath, socks);
             File.WriteAllText(interfacePath, bound);
 
@@ -508,9 +518,12 @@ internal static class NoraDiscordRouting
                 return 1;
             }
 
-            CheckConfigAsync(socksPath, TimeSpan.FromSeconds(10), CancellationToken.None).GetAwaiter().GetResult();
-            CheckConfigAsync(interfacePath, TimeSpan.FromSeconds(10), CancellationToken.None).GetAwaiter().GetResult();
-            output.WriteLine("DISCORD ROUTING SELF-TEST PASS: Discord-only process rules; final=direct; VLESS SOCKS and KRot interface egress valid; " + transitionDetail);
+            if (validateCoreSyntax)
+            {
+                CheckConfigAsync(socksPath, TimeSpan.FromSeconds(10), CancellationToken.None).GetAwaiter().GetResult();
+                CheckConfigAsync(interfacePath, TimeSpan.FromSeconds(10), CancellationToken.None).GetAwaiter().GetResult();
+            }
+            output.WriteLine($"DISCORD ROUTING SELF-TEST PASS: Discord-only process rules; final=direct; synthetic interface/SOCKS config; core_syntax={(validateCoreSyntax ? "validated" : "skipped")}; " + transitionDetail);
             return 0;
         }
         catch (Exception ex)

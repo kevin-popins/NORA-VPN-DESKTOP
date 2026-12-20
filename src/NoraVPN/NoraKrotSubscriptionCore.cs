@@ -59,13 +59,9 @@ internal sealed class NoraKrotSubscriptionCore : IVpnCoreProcess, INoraDiscordMo
             new JsonObject { ["ip_version"] = 6, ["action"] = "reject" },
             new JsonObject { ["action"] = "sniff" },
             new JsonObject { ["port"] = 53, ["action"] = "hijack-dns" },
-            new JsonObject { ["protocol"] = "dns", ["action"] = "hijack-dns" },
-            new JsonObject { ["domain_suffix"] = directDomains, ["action"] = "route", ["outbound"] = "direct" }
+            new JsonObject { ["protocol"] = "dns", ["action"] = "hijack-dns" }
         };
-        var dnsRules = new JsonArray
-        {
-            new JsonObject { ["domain_suffix"] = directDomains!.DeepClone(), ["server"] = "regional" }
-        };
+        var dnsRules = new JsonArray();
         if (policy.Block.DomainSuffixes.Count > 0)
         {
             // Reject before broader direct suffixes (including .ru) and before
@@ -77,6 +73,11 @@ internal sealed class NoraKrotSubscriptionCore : IVpnCoreProcess, INoraDiscordMo
             };
             rules.Insert(4, blocked);
             dnsRules.Insert(0, blocked.DeepClone());
+        }
+        if (policy.Direct.DomainSuffixes.Count > 0)
+        {
+            rules.Add(new JsonObject { ["domain_suffix"] = directDomains, ["action"] = "route", ["outbound"] = "direct" });
+            dnsRules.Add(new JsonObject { ["domain_suffix"] = directDomains!.DeepClone(), ["server"] = "regional" });
         }
         if (policy.Direct.IpCidrs.Count > 0)
             rules.Add(new JsonObject

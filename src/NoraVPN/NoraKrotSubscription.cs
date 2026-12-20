@@ -121,13 +121,16 @@ internal sealed class NoraKrotSubscription
             var domains = routing.GetProperty("direct_domains");
             var networks = routing.GetProperty("direct_ips");
             if (domains.GetArrayLength() > 32768 || networks.GetArrayLength() > 32768) throw Invalid();
-            var suffixes = new HashSet<string>(StringComparer.Ordinal) { "ru", "su", "xn--p1ai" };
+            // Routing is explicit provider policy. Empty direct collections mean
+            // full tunnel; the client must not silently add regional bypasses.
+            var allowedTopLevel = new HashSet<string>(StringComparer.Ordinal) { "ru", "su", "xn--p1ai" };
+            var suffixes = new HashSet<string>(StringComparer.Ordinal);
             foreach (var item in domains.EnumerateArray())
             {
                 var value = item.GetString();
                 if (string.IsNullOrWhiteSpace(value)) throw Invalid();
                 var suffix = new IdnMapping().GetAscii(value).ToLowerInvariant();
-                if (!IsHostname(suffix) || !suffix.Contains('.') && !suffixes.Contains(suffix)) throw Invalid();
+                if (!IsHostname(suffix) || !suffix.Contains('.') && !allowedTopLevel.Contains(suffix)) throw Invalid();
                 suffixes.Add(suffix);
             }
             var policy = new NoraRoutePolicy();

@@ -7,10 +7,10 @@
     <AssemblyName>nvp</AssemblyName>
     <RootNamespace>Nvp</RootNamespace>
     <PublishSingleFile>true</PublishSingleFile>
-    <Version>0.1.0-pre.10</Version>
+    <Version>0.1.0-pre.11</Version>
     <AssemblyVersion>0.1.0.0</AssemblyVersion>
-    <FileVersion>0.1.0.10</FileVersion>
-    <InformationalVersion>0.1.0-pre.10</InformationalVersion>
+    <FileVersion>0.1.0.11</FileVersion>
+    <InformationalVersion>0.1.0-pre.11</InformationalVersion>
   </PropertyGroup>
   <PropertyGroup Condition="'$(TargetFramework)' != 'net8.0-windows'">
     <InvariantGlobalization>true</InvariantGlobalization>
@@ -185,6 +185,15 @@
                      ..\..\assets\locations\USA1.jpg;
                      ..\..\assets\locations\USA2.jpg;
                      ..\..\assets\locations\USA3.jpg;
+                     ..\..\assets\locations\JP1.jpg;
+                     ..\..\assets\locations\JP2.jpg;
+                     ..\..\assets\locations\JP3.jpg;
+                     ..\..\assets\locations\RO1.jpg;
+                     ..\..\assets\locations\RO2.jpg;
+                     ..\..\assets\locations\RO3.jpg;
+                     ..\..\assets\locations\KR1.jpg;
+                     ..\..\assets\locations\KR2.jpg;
+                     ..\..\assets\locations\KR3.jpg;
                      ..\..\assets\locations\VA1.jpg;
                      ..\..\assets\locations\VA2.jpg;
                      ..\..\assets\locations\VA3.jpg;

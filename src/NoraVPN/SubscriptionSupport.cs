@@ -797,7 +797,7 @@ internal static class NoraSubscriptionStore
         var t = tag.ToLowerInvariant();
         if (t.Contains("direct") || t.Contains("freedom") || t.Contains("bypass"))
             return NoraRouteBucket.Direct;
-        if (t.Contains("block") || t.Contains("reject") || t.Contains("blackhole") || t.Contains("ad"))
+        if (t.Contains("block") || t.Contains("reject") || t.Contains("blackhole") || t is "ad" or "ads")
             return NoraRouteBucket.Block;
         if (t.Contains("proxy") || t.Contains("vless") || t.Contains("vmess") || t.Contains("trojan") ||
             t.Contains("vpn") || t.Contains("select"))
@@ -915,26 +915,40 @@ internal static class NoraSubscriptionStore
         }
     }
 
-    // Direct domains should resolve through the local resolver so their answers are
-    // the same region-specific IPs a normal Russian client would get, matching the
-    // provider's DNS split intent.
-    private static void AppendPolicyDnsRules(JsonArray dnsRules, NoraRoutePolicy policy)
+    // Block DNS before querying a resolver; direct domains use the local resolver
+    // so their answers match the same regional egress as their connection.
+    private static void AppendDomainDnsRule(JsonArray rules, NoraRouteMatchers matchers, string? server)
     {
-        var direct = policy.Direct;
-        if (direct.Domains.Count == 0 && direct.DomainSuffixes.Count == 0 &&
-            direct.DomainKeywords.Count == 0 && direct.DomainRegexes.Count == 0)
-            return;
+        if (matchers.Domains.Count == 0 && matchers.DomainSuffixes.Count == 0 &&
+            matchers.DomainKeywords.Count == 0 && matchers.DomainRegexes.Count == 0) return;
         var rule = new JsonObject();
-        if (direct.Domains.Count > 0)
-            rule["domain"] = StringArray(direct.Domains.Distinct());
-        if (direct.DomainSuffixes.Count > 0)
-            rule["domain_suffix"] = StringArray(direct.DomainSuffixes.Distinct());
-        if (direct.DomainKeywords.Count > 0)
-            rule["domain_keyword"] = StringArray(direct.DomainKeywords.Distinct());
-        if (direct.DomainRegexes.Count > 0)
-            rule["domain_regex"] = StringArray(direct.DomainRegexes.Distinct());
-        rule["server"] = "local";
-        dnsRules.Add(rule);
+        if (matchers.Domains.Count > 0) rule["domain"] = StringArray(matchers.Domains.Distinct());
+        if (matchers.DomainSuffixes.Count > 0) rule["domain_suffix"] = StringArray(matchers.DomainSuffixes.Distinct());
+        if (matchers.DomainKeywords.Count > 0) rule["domain_keyword"] = StringArray(matchers.DomainKeywords.Distinct());
+        if (matchers.DomainRegexes.Count > 0) rule["domain_regex"] = StringArray(matchers.DomainRegexes.Distinct());
+        rule["action"] = server is null ? "reject" : "route";
+        if (server is not null) rule["server"] = server;
+        rules.Add(rule);
+    }
+
+    private static bool IsCatchAllDnsPattern(string expression)
+        => expression is "" or ".*" or "^.*$" or "^.*" or ".+" or "^.+$";
+
+    private static void AppendProviderDnsRules(JsonArray rules, NoraNormalizedDnsPolicy provider, bool catchAll)
+    {
+        foreach (var item in provider.Servers.Where(item => !item.Domains.IsEmpty))
+        {
+            var rule = new JsonObject();
+            if (!catchAll) AddMatchers(rule, item.Domains);
+            var expressions = item.Domains.DomainRegexes.Where(expression => IsCatchAllDnsPattern(expression) == catchAll).ToArray();
+            if (expressions.Length > 0) rule["domain_regex"] = StringArray(expressions);
+            else rule.Remove("domain_regex");
+            if (rule.Count == 0) continue;
+            rule["action"] = "route";
+            rule["server"] = item.Tag;
+            if (!string.IsNullOrWhiteSpace(item.Strategy)) rule["strategy"] = item.Strategy;
+            rules.Add(rule);
+        }
     }
 
     private sealed class NoraNormalizedDnsServer
@@ -1009,23 +1023,15 @@ internal static class NoraSubscriptionStore
             // AAAA records here would create an IPv6 black hole under strict_route.
             ["strategy"] = "ipv4_only"
         };
+        dns["reverse_mapping"] = true;
 
         var rules = new JsonArray();
-        foreach (var item in provider.Servers.Where(item => !item.Domains.IsEmpty))
-        {
-            var rule = new JsonObject();
-            AddMatchers(rule, item.Domains);
-            rule["action"] = "route";
-            rule["server"] = item.Tag;
-            if (!string.IsNullOrWhiteSpace(item.Strategy))
-                rule["strategy"] = item.Strategy;
-            rules.Add(rule);
-        }
-        // Provider routing direct rules stay authoritative. This preserves the
-        // existing regional-answer behavior unless the provider supplied a more
-        // specific DNS server for the same domain.
-        if (routePolicy is not null)
-            AppendPolicyDnsRules(rules, routePolicy);
+        // Preserve explicit provider DNS scopes, but never let a generic DNS
+        // catch-all preempt regional/direct DNS or an explicit domain reject.
+        if (routePolicy is not null) AppendDomainDnsRule(rules, routePolicy.Block, null);
+        AppendProviderDnsRules(rules, provider, catchAll: false);
+        if (routePolicy is not null) AppendDomainDnsRule(rules, routePolicy.Direct, "local");
+        AppendProviderDnsRules(rules, provider, catchAll: true);
         if (rules.Count > 0)
             dns["rules"] = rules;
         return dns;
@@ -1502,6 +1508,13 @@ internal static class NoraSubscriptionStore
     {
         RequireCurrentTransportEntry(server);
         var policy = ParseXrayRoutingPolicy(server.RawConfigJson);
+        var routeRules = new JsonArray
+        {
+            new JsonObject { ["action"] = "sniff" },
+            new JsonObject { ["port"] = 53, ["action"] = "hijack-dns" },
+            new JsonObject { ["protocol"] = "dns", ["action"] = "hijack-dns" }
+        };
+        if (policy is not null) AppendPolicyRouteRules(routeRules, policy);
         var root = new JsonObject
         {
             ["log"] = new JsonObject { ["level"] = "info", ["timestamp"] = true },
@@ -1526,15 +1539,13 @@ internal static class NoraSubscriptionStore
             },
             ["route"] = new JsonObject
             {
-                ["rules"] = new JsonArray
-                {
-                    new JsonObject { ["protocol"] = "dns", ["action"] = "hijack-dns" }
-                },
+                ["rules"] = routeRules,
                 ["auto_detect_interface"] = true,
                 ["default_domain_resolver"] = "local",
                 ["final"] = "proxy"
             }
         };
+        if (policy?.BlockBittorrent == true) root["route"]!["find_process"] = true;
         return root.ToJsonString(JsonOptions);
     }
 
@@ -2621,6 +2632,10 @@ internal static class NoraSubscriptionStore
             var negative = new[] { "🇸🇴 Somalia", "🇸🇴 Сомали", "Somalia", "NotAntarctica", "Antarctican" }
                 .All(name => !NoraDisplayRegion.HasAntarcticaName(name) && NoraDisplayRegion.Country(name, "Somalia") == "Somalia");
             var aliases = new[] { "AQ", "Antarctica", "Антарктида" }.All(country => CanonicalCountry(country) == "Antarctica");
+            var koreaIsolation = new[] { "North Korea", "NorthKorea", "Democratic People's Republic of Korea", "Северная Корея", "СевернаяКорея", "КНДР" }
+                .All(country => GuessCountry(country, "fixture.example.test") == CountryNameFromCode("KP") && CanonicalCountry(country) == CountryNameFromCode("KP")) &&
+                new[] { "South Korea", "Republic of Korea", "Korea", "Южная Корея" }
+                    .All(country => GuessCountry(country, "fixture.example.test") == CountryNameFromCode("KR") && CanonicalCountry(country) == CountryNameFromCode("KR"));
             var raw = "vless://00000000-0000-4000-8000-000000000001@fixture.example.test:443?security=tls&type=ws&path=%2Ffixture#" + Uri.EscapeDataString(names[1]);
             var imported = ParsePayload(raw, "https://subscription.example.test/fixture", new Dictionary<string, string>(), _ => { });
             var node = imported.Servers.Single();
@@ -2658,8 +2673,8 @@ internal static class NoraSubscriptionStore
             var direct = TryReadExternalProfileInfo(directPath, out var directInfo) &&
                 NoraDisplayRegion.Country(directInfo.Name, directInfo.Country) == "Антарктида" &&
                 File.ReadAllText(directPath) == transport && File.ReadAllText(metadataPath) == metadataBefore;
-            var passed = positive && negative && aliases && importedCountry && legacy && preserved && untouched && direct;
-            output.WriteLine($"DISPLAY REGION SELF-TEST {(passed ? "PASS" : "FAIL")}: names={positive}; Somalia={negative}; aliases={aliases}; import={importedCountry}; saved={legacy}; refresh_identity={preserved}; raw_unchanged={untouched}; direct={direct}");
+            var passed = positive && negative && aliases && koreaIsolation && importedCountry && legacy && preserved && untouched && direct;
+            output.WriteLine($"DISPLAY REGION SELF-TEST {(passed ? "PASS" : "FAIL")}: names={positive}; Somalia={negative}; aliases={aliases}; korea_isolation={koreaIsolation}; import={importedCountry}; saved={legacy}; refresh_identity={preserved}; raw_unchanged={untouched}; direct={direct}");
             return passed ? 0 : 1;
         }
         catch (Exception exception)
@@ -3853,7 +3868,8 @@ internal static class NoraSubscriptionStore
         ("GE", ["Georgia", "Грузи"]),
         ("AM", ["Armenia", "Армени"]),
         ("IL", ["Israel", "Израил"]),
-        ("KR", ["South Korea", "Korea", "Коре"]),
+        ("KP", ["North Korea", "NorthKorea", "Democratic People's Republic of Korea", "Korea, Democratic People's Republic of", "Korea (North)", "Северная Коре", "СевернаяКоре", "КНДР", "조선민주주의인민공화국"]),
+        ("KR", ["South Korea", "Republic of Korea", "Korea", "Коре"]),
         ("HK", ["Hong Kong", "Гонконг"]),
         ("TW", ["Taiwan", "Тайван"]),
         ("AU", ["Australia", "Австрали"]),

@@ -9,7 +9,7 @@ namespace Nvp;
 
 internal static class NoraKrotSubscriptionTests
 {
-    internal static int Run(TextWriter output)
+    internal static int Run(TextWriter output, bool validateCoreSyntax = false)
     {
         const string url = "https://panel.example.test/sub/test";
         var root = Path.Combine(NoraSelfTestPaths.BaseDirectory, "nora-krot-" + Guid.NewGuid().ToString("N"));
@@ -17,7 +17,7 @@ internal static class NoraKrotSubscriptionTests
         try
         {
             Environment.SetEnvironmentVariable("NORA_DATA_ROOT", root);
-            string Key(string name, byte version = 1, string ip = "203.0.113.0/24", string host = "198.51.100.91") =>
+            string Key(string name, byte version = 1, string ip = "203.0.113.0/24", string host = "198.51.100.91", bool fullTunnel = false) =>
                 "nora1." + NoraSubscriptionMetadata.Encode(JsonSerializer.SerializeToUtf8Bytes(new
                 {
                     schema = "nora-connection-key-v1", transport_profile = "tls_http_cover_v1",
@@ -26,7 +26,7 @@ internal static class NoraKrotSubscriptionTests
                     server = new { host, port = 443, tls_name = "test.example.org", cover_host = "test.example.org" },
                     tunnel = new { client_ip = version == 1 ? "10.66.0.10" : "10.66.1.10", server_ip = "10.66.0.1",
                         cidr = version == 1 ? "10.66.0.0/24" : "10.66.0.0/16", dns = new[] { "1.1.1.1" } },
-                    routing = new { direct_domains = new[] { "ru", "xn--p1ai", "yandex.com" }, direct_ips = new[] { ip },
+                    routing = new { direct_domains = fullTunnel ? Array.Empty<string>() : new[] { "ru", "su", "xn--p1ai", "yandex.com" }, direct_ips = fullTunnel ? Array.Empty<string>() : new[] { ip },
                         blocked_domains = new[] { "blocked.ru", "deny.yandex.com" } }
                 }));
             object xray = new
@@ -38,6 +38,12 @@ internal static class NoraKrotSubscriptionTests
                 }}
             };
             var key = Key("🇳🇱 Netherlands");
+            const string legacyLink = "vless://11111111-1111-4111-8111-111111111111@198.51.100.12:443?security=tls&type=ws&path=%2Flegacy#Legacy";
+            foreach (var legacyBody in new[] { legacyLink, Convert.ToBase64String(Encoding.UTF8.GetBytes(legacyLink)), JsonSerializer.Serialize(new[] { xray }) })
+            {
+                var legacy = NoraSubscriptionStore.ParsePayload(legacyBody, url, new Dictionary<string, string>(), _ => { });
+                Require(legacy.Servers.Count == 1 && legacy.Servers[0].Krot is null && NoraSubscriptionStore.IsUsableServer(legacy.Servers[0]), "legacy URI/base64/JSON stays Xray");
+            }
             var log = new List<string>();
             var handler = new Handler();
             using var http = new HttpClient(handler);
@@ -53,7 +59,9 @@ internal static class NoraKrotSubscriptionTests
             var first = original.Servers[1];
             NoraAppState.SaveActiveProfilePath(first.LocalPath);
             Require(first.Protocol == "KRot" && NoraSubscriptionStore.IsUsableServer(first) &&
-                NoraSubscriptionStore.IsSupportedXrayProtocol(original.Servers[0].Protocol), "mixed order");
+                NoraSubscriptionStore.IsSupportedXrayProtocol(original.Servers[0].Protocol) &&
+                NoraSubscriptionStore.SingleKrotChoice(original.Servers) is null &&
+                NoraSubscriptionStore.SingleKrotChoice([first]) == first, "mixed order and explicit profile selection");
             Require(NoraProtectedDisplay.IsProtected(first) && !NoraProtectedDisplay.TryDisclose(first, () => throw new Exception()) &&
                 !NoraProtectedDisplay.EndpointText(first).Contains(first.Host), "protected display");
             Require(NoraSubscriptionStore.BuildXrayConfig(original.Servers[0]).Contains("vless") &&
@@ -100,7 +108,17 @@ internal static class NoraKrotSubscriptionTests
                 !router.Contains("test-credential"), "split route, strict default and DNS");
             var path = Path.Combine(root, "router.json");
             File.WriteAllText(path, router);
-            NoraDiscordRouting.CheckConfigAsync(path, TimeSpan.FromSeconds(10), CancellationToken.None, discordMode: false).GetAwaiter().GetResult();
+            if (validateCoreSyntax)
+                NoraDiscordRouting.CheckConfigAsync(path, TimeSpan.FromSeconds(10), CancellationToken.None, discordMode: false).GetAwaiter().GetResult();
+            var full = NoraKrotSubscription.Parse(Key("Full fixture", fullTunnel: true));
+            var (fullProfile, fullPolicy) = full.Krot!.Open(full);
+            Require(fullPolicy.Direct.IsEmpty, "empty provider direct collections remain full tunnel");
+            using var fullRouter = JsonDocument.Parse(NoraKrotSubscriptionCore.BuildRouter(fullProfile.Tunnel, fullPolicy, "Physical fixture"));
+            Require(fullRouter.RootElement.GetProperty("route").GetProperty("rules").EnumerateArray().All(rule =>
+                    !rule.TryGetProperty("outbound", out var outbound) || outbound.GetString() != "direct") &&
+                fullRouter.RootElement.GetProperty("dns").GetProperty("rules").EnumerateArray().All(rule =>
+                    !rule.TryGetProperty("server", out var resolver) || resolver.GetString() != "regional"), "full config has no empty direct catch-all or regional DNS scope");
+            Require(NoraSubscriptionRoutingTests.Run(output) == 0, "routing/DNS configuration scenarios");
 
             foreach (var malformed in new[] { "nora1.invalid", Key("Bad", ip: "0.0.0.0/0"), Key("Bad", host: "invalid host") })
                 Require(Blocked(() => Fetch(xray, malformed)), "invalid mixed generation");
@@ -120,7 +138,7 @@ internal static class NoraKrotSubscriptionTests
             Require(removed.Servers.Single().Krot is null && !NoraSubscriptionStore.IsUsableServer(only.Servers[0]) &&
                 !NoraSubscriptionStore.TryLoadServer(first.LocalPath, out _) &&
                 Blocked(() => NoraKrotSubscription.LoadCurrentProfile(first.LocalPath, oldRevision)), "revocation");
-            output.WriteLine("KROT SUBSCRIPTION PASS: one fetch, mixed order, DPAPI, protection, rotation, stale/removed keys, split DNS, IPv6 rejection, native sing-box check, cancellation, relay loss, router exit, GUI stop and EOF");
+            output.WriteLine($"KROT SUBSCRIPTION PASS: one fetch, mixed order, DPAPI, protection, rotation, stale/removed keys, full/split DNS, IPv6 rejection, fake lifecycle/GUI-stop/EOF; core_syntax={(validateCoreSyntax ? "validated" : "skipped")}");
             return 0;
         }
         catch (Exception ex) { output.WriteLine("KROT SUBSCRIPTION FAIL: " + ex.Message); return 1; }

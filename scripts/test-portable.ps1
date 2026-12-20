@@ -33,6 +33,15 @@ $required = @(
     "cores\awg.exe",
     "cores\wintun.dll",
     "assets\router-with-screen-svgrepo-com.svg",
+    "assets\locations\JP1.jpg",
+    "assets\locations\JP2.jpg",
+    "assets\locations\JP3.jpg",
+    "assets\locations\RO1.jpg",
+    "assets\locations\RO2.jpg",
+    "assets\locations\RO3.jpg",
+    "assets\locations\KR1.jpg",
+    "assets\locations\KR2.jpg",
+    "assets\locations\KR3.jpg",
     "assets\locations\AQ1.jpg",
     "assets\locations\AQ2.jpg",
     "assets\locations\AQ3.jpg",
@@ -97,7 +106,8 @@ if ($VerificationMode -eq 'Isolated') {
     $commands = @('import-input-selftest', 'deep-link-selftest', 'technical-row-selftest',
         'subscription-reliability-selftest', 'subscription-refresh-selftest', 'subscription-metadata-selftest',
         'protected-display-selftest', 'purchase-link-selftest', 'display-region-selftest',
-        'subscription-order-selftest', 'country-flag-selftest', 'location-artwork-selftest')
+        'subscription-order-selftest', 'country-flag-selftest', 'location-artwork-selftest',
+        'krot-subscription-selftest', 'client-recovery-selftest', 'discord-routing-selftest', 'run-log-selftest')
     $results = [Collections.Generic.List[object]]::new()
     $manifest = [ordered]@{
         Schema = 'nora-isolated-portable-verification-v1'; Status = 'Running'; StartedUtc = [DateTime]::UtcNow.ToString('O')

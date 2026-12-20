@@ -107,9 +107,9 @@ function Get-NoraStaticAssetEvidence([string]$ArtifactRoot, [string]$ProjectRoot
     $include = @($projectXml.Project.ItemGroup.Content | Where-Object { $_.Include -like '*assets\locations\*' })
     if ($include.Count -ne 1 -or $include[0].Include.Contains('*')) { throw 'Location shipping assets must use one explicit allow-list.' }
     $entries = @($include[0].Include.Split(';') | ForEach-Object { $_.Trim() } | Where-Object { $_ })
-    if ($entries.Count -ne 80 -or @($entries | Sort-Object -Unique).Count -ne 80) { throw 'The location allow-list must contain exactly 80 distinct shipping files.' }
+    if ($entries.Count -ne 89 -or @($entries | Sort-Object -Unique).Count -ne 89) { throw 'The location allow-list must contain exactly 89 distinct shipping files.' }
     $actual = @(Get-ChildItem -LiteralPath (Join-Path $ArtifactRoot 'assets\locations') -File)
-    if ($actual.Count -ne 80) { throw 'The artifact location folder must contain exactly the 80 approved files.' }
+    if ($actual.Count -ne 89) { throw 'The artifact location folder must contain exactly the 89 approved files.' }
     $locations = foreach ($entry in $entries) {
         $name = [IO.Path]::GetFileName($entry)
         $source = [IO.Path]::GetFullPath((Join-Path (Join-Path $ProjectRoot 'src\NoraVPN') $entry))

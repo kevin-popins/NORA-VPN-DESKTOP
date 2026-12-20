@@ -643,7 +643,7 @@ internal sealed partial class NoraWpfWindow : Window
     private readonly NoraSubscriptionRefreshScheduler _subscriptionRefreshScheduler;
     private readonly Stopwatch _connectedFor = new();
     private readonly StringBuilder _logs = new();
-    private NoraRunLog? _runLog;
+    private NoraLogStore? _runLog;
     private readonly Dictionary<string, PingStatus> _ping = new(StringComparer.OrdinalIgnoreCase);
     private readonly List<NoraTrafficGraph> _graphs = [];
     private readonly Dictionary<string, TextBlock> _userStatusText = new(StringComparer.OrdinalIgnoreCase);
@@ -728,7 +728,10 @@ internal sealed partial class NoraWpfWindow : Window
             _subscriptionRefreshCoordinator,
             HandleAutomaticSubscriptionRefresh,
             passCompleted: HandleAutomaticSubscriptionRefreshPass);
-        _runLog = NoraRunLog.StartNew();
+        _runLog = NoraLogStore.TryOpen(Path.Combine(NoraAppState.DataRoot, "logs"));
+        if (_runLog is not null)
+            foreach (var line in _runLog.ReadRecent(1200)) _logs.AppendLine(line);
+        TrimInMemoryLog();
         Title = "NORA VPN";
         Icon = LoadBrandWindowIcon();
         Width = NoraWindowScalePolicy.DesignWidth;
@@ -3019,6 +3022,12 @@ internal sealed partial class NoraWpfWindow : Window
             return NoraDisplayRegion.BermudaCode;
         if (NoraDisplayRegion.HasVaticanName(serverName))
             return NoraDisplayRegion.VaticanCode;
+        if (NoraDisplayRegion.HasJapanName(serverName))
+            return NoraDisplayRegion.JapanCode;
+        if (NoraDisplayRegion.HasRomaniaName(serverName))
+            return NoraDisplayRegion.RomaniaCode;
+        if (NoraDisplayRegion.HasSouthKoreaName(serverName))
+            return NoraDisplayRegion.SouthKoreaCode;
         var name = NormalizeLocationSearchText(serverName);
         var namedLocation = NamedLocationArtworkKey(name);
         if (namedLocation.Length > 0)
@@ -3078,6 +3087,12 @@ internal sealed partial class NoraWpfWindow : Window
             return NoraDisplayRegion.BermudaCode;
         if (NoraDisplayRegion.IsVaticanCountry(country))
             return NoraDisplayRegion.VaticanCode;
+        if (NoraDisplayRegion.IsJapanCountry(country))
+            return NoraDisplayRegion.JapanCode;
+        if (NoraDisplayRegion.IsRomaniaCountry(country))
+            return NoraDisplayRegion.RomaniaCode;
+        if (NoraDisplayRegion.IsSouthKoreaCountry(country))
+            return NoraDisplayRegion.SouthKoreaCode;
         var normalized = NormalizeLocationSearchText(country);
         return normalized switch
         {
@@ -3194,6 +3209,9 @@ internal sealed partial class NoraWpfWindow : Window
                 ["AQ"] = 5,
                 ["BM"] = 3,
                 ["VA"] = 3,
+                ["JP"] = 3,
+                ["RO"] = 3,
+                ["KR"] = 3,
                 ["Germany"] = 5,
                 ["Netherlands"] = 5,
                 ["Poland"] = 3,
@@ -3215,7 +3233,7 @@ internal sealed partial class NoraWpfWindow : Window
             var freeTierPassed = expectedCounts.Keys.All(key => LoadLocationImages(key, loadAll: false).Count == 1);
             var allFramesPassed = expectedCounts.All(pair => LoadLocationImages(pair.Key, loadAll: true).Count == pair.Value);
             var shippingFiles = Directory.GetFiles(root).Where(path => Path.GetExtension(path).ToLowerInvariant() is ".png" or ".jpg" or ".jpeg").ToArray();
-            var complete = shippingFiles.Length == 80 && shippingFiles.All(path => LoadBitmap(path) is BitmapSource { PixelWidth: > 0, PixelHeight: > 0 });
+            var complete = shippingFiles.Length == 89 && shippingFiles.All(path => LoadBitmap(path) is BitmapSource { PixelWidth: > 0, PixelHeight: > 0 });
             var namedAssets = new[] { "earth", "moon", "universe", "welocmescreengirl" }.All(name => LoadNamedVisualAsset(name) is not null);
             var aqPaths = FindLocationPaths(root, "AQ");
             var aqOrder = aqPaths.Select(Path.GetFileNameWithoutExtension).SequenceEqual(new[] { "AQ1", "AQ2", "AQ3", "AQ4", "AQ5" });
@@ -5877,6 +5895,7 @@ internal sealed partial class NoraWpfWindow : Window
     {
         var root = new Grid();
         root.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto });
+        root.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto });
         root.RowDefinitions.Add(new RowDefinition { Height = new GridLength(1, GridUnitType.Star) });
 
         var allLines = NoraProtectedDisplay.Redact(_logs.ToString())
@@ -5889,14 +5908,24 @@ internal sealed partial class NoraWpfWindow : Window
 
         var header = new Grid();
         header.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
-        header.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
-        header.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
-        header.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
         var titleStack = new StackPanel();
         titleStack.Children.Add(new TextBlock { Text = "Logs", FontSize = 42, FontWeight = FontWeights.Bold });
-        var subtitle = new TextBlock { FontSize = 16, Foreground = NoraWpfTheme.MutedBrush, Margin = new Thickness(0, 8, 0, 0) };
+        titleStack.Children.Add(new TextBlock
+        {
+            Text = $"NORA VPN {NoraApplicationIdentity.CurrentVersion}",
+            FontSize = 13, Foreground = NoraWpfTheme.TextBrush, Margin = new Thickness(0, 4, 0, 0)
+        });
+        titleStack.Children.Add(new TextBlock
+        {
+            Text = "Saved for up to 7 days · 25 MB",
+            FontSize = 11, Foreground = NoraWpfTheme.DimBrush, Margin = new Thickness(0, 3, 0, 0)
+        });
+        var subtitle = new TextBlock { FontSize = 13, Foreground = NoraWpfTheme.MutedBrush, Margin = new Thickness(0, 6, 0, 0), TextWrapping = TextWrapping.Wrap };
         titleStack.Children.Add(subtitle);
         header.Children.Add(titleStack);
+        var actions = new StackPanel { Orientation = Orientation.Horizontal, Margin = new Thickness(0, 12, 0, 0) };
+        Grid.SetRow(actions, 1);
+        root.Children.Add(actions);
 
         var testColor = _diagnosticRunning ? NoraWpfTheme.Red : NoraWpfTheme.Orange;
         var testContent = new StackPanel { Orientation = Orientation.Horizontal, VerticalAlignment = VerticalAlignment.Center };
@@ -5910,7 +5939,7 @@ internal sealed partial class NoraWpfWindow : Window
         });
         testContent.Children.Add(new TextBlock
         {
-            Text = _diagnosticRunning ? "Cancel" : "Run test",
+            Text = _diagnosticRunning ? "Cancel" : "Diagnose",
             FontSize = 12,
             FontWeight = FontWeights.SemiBold,
             Foreground = NoraWpfTheme.Brush(testColor),
@@ -5926,7 +5955,7 @@ internal sealed partial class NoraWpfWindow : Window
             Width = 112,
             Height = 46,
             VerticalAlignment = VerticalAlignment.Top,
-            Margin = new Thickness(0, 8, 8, 0),
+            Margin = new Thickness(0, 0, 8, 0),
             ToolTip = _diagnosticRunning ? "Cancel the current connection test" : "Run a complete test for the selected server",
             IsEnabled = _diagnosticRunning || _state is TunnelState.Ready or TunnelState.Failed
         };
@@ -5941,8 +5970,7 @@ internal sealed partial class NoraWpfWindow : Window
             }
             await RunConnectionDiagnosticAsync();
         };
-        Grid.SetColumn(testBtn, 1);
-        header.Children.Add(testBtn);
+        actions.Children.Add(testBtn);
 
         var copyBtn = new NoraFxButton(Color.FromArgb(20, 255, 156, 38), Color.FromArgb(46, 255, 156, 38), 16, accent: true)
         {
@@ -5950,20 +5978,28 @@ internal sealed partial class NoraWpfWindow : Window
             Width = 46,
             Height = 46,
             VerticalAlignment = VerticalAlignment.Top,
-            Margin = new Thickness(0, 8, 8, 0),
-            ToolTip = string.IsNullOrWhiteSpace(_latestDiagnosticReport) ? "Copy all logs" : "Copy the latest diagnostic report"
+            Margin = new Thickness(0, 0, 8, 0),
+            ToolTip = "Copy saved logs and the latest diagnostic report"
         };
         copyBtn.Click += (_, _) =>
         {
             try
             {
-                WpfClipboard.SetText(NoraProtectedDisplay.Redact(string.IsNullOrWhiteSpace(_latestDiagnosticReport) ? _logs.ToString() : _latestDiagnosticReport));
+                WpfClipboard.SetText(SafeLogExportText());
                 ShowToast("Diagnostic report copied", "Send this report to support without exposing subscription keys.", ToastKind.Success);
             }
             catch { }
         };
-        Grid.SetColumn(copyBtn, 2);
-        header.Children.Add(copyBtn);
+        actions.Children.Add(copyBtn);
+
+        var exportBtn = new NoraFxButton(NoraWpfTheme.Card2, Color.FromRgb(31, 38, 49), 16, accent: false)
+        {
+            Content = new TextBlock { Text = "Export logs", FontSize = 12, FontWeight = FontWeights.SemiBold, Foreground = NoraWpfTheme.TextBrush },
+            Width = 100, Height = 46, Margin = new Thickness(0, 0, 8, 0),
+            ToolTip = "Save a redacted copy of the retained journal"
+        };
+        exportBtn.Click += async (_, _) => await ExportLogsAsync();
+        actions.Children.Add(exportBtn);
 
         var clearBtn = new NoraFxButton(Colors.Transparent, Color.FromArgb(40, 235, 82, 82), 16, accent: false)
         {
@@ -5971,11 +6007,16 @@ internal sealed partial class NoraWpfWindow : Window
             Width = 46,
             Height = 46,
             VerticalAlignment = VerticalAlignment.Top,
-            Margin = new Thickness(0, 8, 0, 0),
-            ToolTip = "Clear the log view"
+            Margin = new Thickness(0),
+            ToolTip = "Clear the saved journal and log view"
         };
         clearBtn.Click += (_, _) =>
         {
+            if (_runLog is not null && !_runLog.Clear())
+            {
+                ShowToast("Journal unavailable", "The saved journal could not be cleared. Try again.", ToastKind.Error);
+                return;
+            }
             _logs.Clear();
             if (!_diagnosticRunning)
             {
@@ -5984,8 +6025,7 @@ internal sealed partial class NoraWpfWindow : Window
             }
             RenderPage(PageKind.Logs);
         };
-        Grid.SetColumn(clearBtn, 3);
-        header.Children.Add(clearBtn);
+        actions.Children.Add(clearBtn);
         root.Children.Add(header);
 
         var console = new Border
@@ -5997,7 +6037,7 @@ internal sealed partial class NoraWpfWindow : Window
             Margin = new Thickness(0, 18, 0, 0),
             ClipToBounds = true
         };
-        Grid.SetRow(console, 1);
+        Grid.SetRow(console, 2);
 
         var consoleGrid = new Grid();
         console.Child = consoleGrid;
@@ -6030,8 +6070,10 @@ internal sealed partial class NoraWpfWindow : Window
         var list = new StackPanel { Margin = new Thickness(12, 8, 12, 12) };
         foreach (var line in lines)
         {
-            var match = Regex.Match(line, @"^\[(\d{2}:\d{2}:\d{2})\]\s?(.*)$");
+            var match = Regex.Match(line, @"^\[(\d{2}:\d{2}:\d{2}|\d{4}-\d{2}-\d{2}T[^\]]+)\]\s?(.*)$");
             var time = match.Success ? match.Groups[1].Value : "";
+            if (time.Contains('T') && DateTimeOffset.TryParse(time, CultureInfo.InvariantCulture, DateTimeStyles.None, out var savedAt))
+                time = savedAt.ToLocalTime().ToString("HH:mm:ss", CultureInfo.InvariantCulture);
             var message = match.Success ? match.Groups[2].Value : line;
             var tone = ClassifyLogLine(message);
             if (tone == LogTone.Error) errorCount++;
@@ -6113,6 +6155,41 @@ internal sealed partial class NoraWpfWindow : Window
         subtitle.Text = summary;
 
         return root;
+    }
+
+    private string SafeLogExportText()
+        => _runLog?.ReadAllSafeExport(_latestDiagnosticReport) ??
+           $"NORA VPN {NoraApplicationIdentity.FullVersion}\n" + string.Join("\n",
+               ($"{_logs}\n{_latestDiagnosticReport}").Split(['\r', '\n'], StringSplitOptions.RemoveEmptyEntries)
+                   .Select(NoraLogStore.Sanitize));
+
+    private async Task ExportLogsAsync()
+    {
+        var dialog = new Microsoft.Win32.SaveFileDialog
+        {
+            Title = "Export logs", Filter = "Text journal (*.txt)|*.txt", DefaultExt = ".txt",
+            AddExtension = true, OverwritePrompt = true,
+            FileName = $"NORA-Windows-logs-{DateTime.Now:yyyyMMdd-HHmmss}.txt"
+        };
+        if (dialog.ShowDialog(this) != true) return;
+        try
+        {
+            var report = _latestDiagnosticReport;
+            var fallback = _runLog is null ? SafeLogExportText() : "";
+            var saved = await Task.Run(() =>
+            {
+                if (_runLog is not null) return _runLog.TryExportTo(dialog.FileName, report);
+                File.WriteAllText(dialog.FileName, fallback, new UTF8Encoding(false));
+                return true;
+            });
+            ShowToast(saved ? "Logs exported" : "Export unavailable",
+                saved ? "The redacted journal is ready to share." : "Choose another file and try again.",
+                saved ? ToastKind.Success : ToastKind.Error);
+        }
+        catch
+        {
+            ShowToast("Export unavailable", "The journal could not be saved. Choose another file and try again.", ToastKind.Error);
+        }
     }
 
     private async Task RunConnectionDiagnosticAsync()
@@ -7486,10 +7563,10 @@ internal sealed partial class NoraWpfWindow : Window
             Dispatcher.Invoke(() => AppendLog(message));
             return;
         }
-        var line = $"[{DateTime.Now:HH:mm:ss}] {NoraProtectedDisplay.SanitizeLog(message)}";
+        var line = $"[{DateTime.Now:HH:mm:ss}] {NoraLogStore.Sanitize(message)}";
         _logs.AppendLine(line);
         TrimInMemoryLog();
-        _runLog?.Append(line);
+        _runLog?.Append(message);
     }
 
     private void TrimInMemoryLog()
@@ -10787,6 +10864,12 @@ internal sealed class FlagIcon : FrameworkElement
             return NoraDisplayRegion.BermudaCode;
         if (NoraDisplayRegion.IsVaticanCountry(value))
             return NoraDisplayRegion.VaticanCode;
+        if (NoraDisplayRegion.IsJapanCountry(value))
+            return NoraDisplayRegion.JapanCode;
+        if (NoraDisplayRegion.IsRomaniaCountry(value))
+            return NoraDisplayRegion.RomaniaCode;
+        if (NoraDisplayRegion.IsSouthKoreaCountry(value))
+            return NoraDisplayRegion.SouthKoreaCode;
         if (value.Length == 2 && value.All(char.IsLetter))
         {
             value = value.ToUpperInvariant();
@@ -10943,91 +11026,4 @@ internal sealed class NoraInstallWindow : Window
     }
 }
 
-// The technical log is intentionally a single bounded session file. Starting
-// the real GUI creates a clean nora.log, so a long-lived portable folder never
-// accumulates days of unrelated launches.
-internal sealed class NoraRunLog
-{
-    private const int MaximumBytes = 1_250_000;
-    private readonly object _gate = new();
-    private readonly string _path;
-    private long _length;
-
-    private NoraRunLog(string path)
-    {
-        _path = path;
-    }
-
-    public static NoraRunLog? StartNew()
-    {
-        try
-        {
-            var directory = Path.Combine(NoraAppState.DataRoot, "logs");
-            return StartNewInDirectory(directory);
-        }
-        catch
-        {
-            // Disk logging must never prevent the desktop client from starting.
-            return null;
-        }
-    }
-
-    internal static int RunSelfTest(System.IO.TextWriter output)
-    {
-        var directory = Path.Combine(Path.GetTempPath(), "nora-run-log-" + Guid.NewGuid().ToString("N"));
-        try
-        {
-            var first = StartNewInDirectory(directory)!;
-            first.Append("first launch");
-            var next = StartNewInDirectory(directory)!;
-            next.Append("second launch");
-            var path = Path.Combine(directory, "nora.log");
-            var reset = !File.ReadAllText(path, Encoding.UTF8).Contains("first launch", StringComparison.Ordinal) &&
-                        File.ReadAllText(path, Encoding.UTF8).Contains("second launch", StringComparison.Ordinal);
-            for (var index = 0; index < 20_000; index++)
-                next.Append("bounded session entry " + index.ToString("D5") + " " + new string('x', 72));
-
-            var size = new System.IO.FileInfo(path).Length;
-            var bounded = size <= MaximumBytes + 4_096;
-            output.WriteLine($"RUN-LOG SELFTEST: reset={reset}; bounded={bounded}; bytes={size}");
-            return reset && bounded ? 0 : 1;
-        }
-        finally
-        {
-            try { Directory.Delete(directory, recursive: true); } catch { }
-        }
-    }
-
-    private static NoraRunLog StartNewInDirectory(string directory)
-    {
-        Directory.CreateDirectory(directory);
-        var path = Path.Combine(directory, "nora.log");
-        File.WriteAllText(path, "", Encoding.UTF8);
-        return new NoraRunLog(path);
-    }
-
-    public void Append(string line)
-    {
-        try
-        {
-            var payload = line + Environment.NewLine;
-            var payloadBytes = Encoding.UTF8.GetByteCount(payload);
-            lock (_gate)
-            {
-                if (_length + payloadBytes > MaximumBytes)
-                {
-                    const string trimmed = "[NORA] Earlier entries from this launch were trimmed to keep the log bounded.";
-                    File.WriteAllText(_path, trimmed + Environment.NewLine, Encoding.UTF8);
-                    _length = Encoding.UTF8.GetByteCount(trimmed + Environment.NewLine);
-                }
-                File.AppendAllText(_path, payload, Encoding.UTF8);
-                _length += payloadBytes;
-            }
-        }
-        catch
-        {
-            // Logging is best effort only.
-        }
-    }
-}
 #endif
