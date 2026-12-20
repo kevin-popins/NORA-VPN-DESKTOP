@@ -107,7 +107,8 @@ if ($VerificationMode -eq 'Isolated') {
         'subscription-reliability-selftest', 'subscription-refresh-selftest', 'subscription-metadata-selftest',
         'protected-display-selftest', 'purchase-link-selftest', 'display-region-selftest',
         'subscription-order-selftest', 'country-flag-selftest', 'location-artwork-selftest',
-        'krot-subscription-selftest', 'client-recovery-selftest', 'discord-routing-selftest', 'run-log-selftest')
+        'krot-subscription-selftest', 'client-recovery-selftest', 'discord-routing-selftest', 'run-log-selftest',
+        'traffic-history-selftest')
     $results = [Collections.Generic.List[object]]::new()
     $manifest = [ordered]@{
         Schema = 'nora-isolated-portable-verification-v1'; Status = 'Running'; StartedUtc = [DateTime]::UtcNow.ToString('O')

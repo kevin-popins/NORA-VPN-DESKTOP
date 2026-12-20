@@ -123,7 +123,7 @@ internal static class NoraErrors
         D("NORA-KRT-3005", NoraErrorSeverity.Error, "KRot network setup failed", "KRot could not apply or verify its DNS and full-tunnel routes.", "The Windows network state does not match the routes required by the KRot adapter.", "Disconnect other VPNs, run as administrator, and reconnect."),
         D("NORA-KRT-3006", NoraErrorSeverity.Error, "KRot data channel failed", "The encrypted KRot session stopped while carrying tunnel packets.", "Frame encryption, authentication, stream framing, or relay packet processing failed.", "Reconnect. If it repeats, send this code and Logs to the server owner."),
         D("NORA-KRT-3007", NoraErrorSeverity.Error, "KRot reconnect failed", "KRot could not resume the session after the network path changed.", "The resume token, retained session, replay window, or reconnect deadline was rejected.", "Reconnect manually. If it repeats during Wi-Fi/mobile changes, update both client and server core."),
-        D("NORA-KRT-3008", NoraErrorSeverity.Error, "KRot server is unavailable", "The KRot relay did not accept or retain the session.", "The server service is stopped, unreachable, overloaded, or incompatible with this client core.", "Check the VPS KRot service and version, then retry."),
+        D("NORA-KRT-3008", NoraErrorSeverity.Error, "KRot server is unavailable", "The KRot relay did not accept or retain the session.", "The server service is stopped, unreachable, overloaded, or incompatible with this client core.", "Refresh the subscription or contact your provider."),
 
         D("NORA-XRY-3101", NoraErrorSeverity.Error, "Xray components are missing", "The VLESS/Xray backend or its TUN frontend is not available.", "xray.exe or sing-box.exe is absent, blocked, or cannot be launched.", "Restore the complete application folder and check Windows Security quarantine."),
         D("NORA-XRY-3102", NoraErrorSeverity.Error, "VLESS profile is incomplete", "The selected VLESS node is missing required transport or security parameters.", "The subscription did not provide a usable UUID, host, Reality/TLS, or transport configuration.", "Refresh the subscription. If only this node fails, select another node."),
@@ -143,6 +143,7 @@ internal static class NoraErrors
         D("NORA-SUB-4004", NoraErrorSeverity.Error, "Subscription could not be read", "The downloaded subscription is malformed or incomplete.", "Its Base64, YAML, JSON, URI, or protocol fields could not be parsed safely.", "Refresh the link in the provider panel and import it again."),
         D("NORA-SUB-4005", NoraErrorSeverity.Error, "Subscription could not be saved", "NORA VPN could not store the imported subscription on this computer.", "The application data directory is unavailable or not writable.", "Check free disk space and folder permissions, then retry."),
 
+#if !WINDOWS
         D("NORA-VPS-5001", NoraErrorSeverity.Error, "VPS details are incomplete", "Required VPS or SSH fields are missing or invalid.", "Provisioning cannot begin without a valid host, port, SSH user, and authentication.", "Correct the highlighted VPS fields and try again."),
         D("NORA-VPS-5002", NoraErrorSeverity.Error, "SSH connection failed", "NORA VPN could not authenticate to the VPS.", "The server, SSH port, user, password, host key, or firewall rejected the connection.", "Verify the SSH details by logging in to the VPS, then retry."),
         D("NORA-VPS-5003", NoraErrorSeverity.Error, "KRot installation failed", "KRot could not be installed or verified on the VPS.", "A remote install, service, upload, firewall, or verification command failed.", "Open Logs for the failed remote step, fix the VPS issue, and run Install again."),
@@ -155,6 +156,7 @@ internal static class NoraErrors
         D("NORA-USR-6004", NoraErrorSeverity.Error, "User was not deleted", "The server did not disable the selected KRot credential.", "The SSH mutation or remote verification step failed.", "Retry after confirming the VPS is reachable."),
         D("NORA-USR-6005", NoraErrorSeverity.Warning, "User statistics are stale", "NORA VPN could not refresh user status and traffic right now.", "The background SSH statistics refresh failed; existing values remain visible.", "No action is required unless it continues. Check VPS availability in Logs.", false),
         D("NORA-USR-6006", NoraErrorSeverity.Error, "Connection key is unavailable", "NORA VPN could not reconstruct or copy this user's connection key.", "The local credential material is missing or the clipboard operation failed.", "Create a new user key if the original credential is no longer stored."),
+#endif
 
         D("NORA-NET-7001", NoraErrorSeverity.Error, "DNS check failed", "The protected DNS request did not complete through the tunnel.", "DNS routing, hijacking, or the selected server's DNS path is unavailable.", "Reconnect or select another server."),
         D("NORA-NET-7002", NoraErrorSeverity.Error, "HTTPS check failed", "The protected web request did not complete through the tunnel.", "The tunnel exists, but verified HTTPS traffic is blocked or misrouted.", "Reconnect, disable competing VPNs, or select another server."),
@@ -218,9 +220,11 @@ internal static class NoraErrors
         Expect(NoraOperation.Connect, new InvalidOperationException("VPN core started, but internet traffic did not pass through it"), "NORA-CON-2010");
         Expect(NoraOperation.Connect, new InvalidOperationException("xray.exe was not found in the NORA VPN cores directory"), "NORA-XRY-3101");
         Expect(NoraOperation.ImportProfile, new InvalidOperationException("Unsupported key. Expected nora1"), "NORA-CFG-8003");
+#if !WINDOWS
         Expect(NoraOperation.RefreshUsers, new TimeoutException("SSH connection timed out"), "NORA-USR-6005", showToast: false);
         Expect(NoraOperation.InstallServer, new InvalidOperationException("SSH authentication failed"), "NORA-VPS-5002");
         Expect(NoraOperation.UninstallServer, new InvalidOperationException("plink.exe exited with code 1"), "NORA-VPS-5002");
+#endif
         Expect(NoraOperation.Connect, new InvalidOperationException("Full-tunnel 0.0.0.0/1 route is missing"), "NORA-NET-7003");
         Expect(NoraOperation.Connect, new InvalidOperationException("Wintun adapter session could not be opened"), "NORA-KRT-3004");
         Expect(NoraOperation.Connect, new InvalidOperationException("KRot credential was rejected by server"), "NORA-KRT-3003");
@@ -247,8 +251,10 @@ internal static class NoraErrors
 
     private static string ClassifyCode(NoraOperation operation, Exception exception, string m)
     {
+#if !WINDOWS
         if (operation == NoraOperation.RefreshUsers)
             return "NORA-USR-6005";
+#endif
         if (operation == NoraOperation.BackendRuntime)
             return "NORA-CON-2011";
         if (operation == NoraOperation.SwitchServer)
@@ -260,6 +266,7 @@ internal static class NoraErrors
             return "NORA-APP-1001";
         }
 
+#if !WINDOWS
         if (operation is NoraOperation.CreateUser or NoraOperation.DeleteUser or NoraOperation.CopyKey)
         {
             if (Has(m, "no stored ssh", "manage users", "self-hosted")) return "NORA-USR-6001";
@@ -287,6 +294,7 @@ internal static class NoraErrors
             return "NORA-VPS-5005";
         }
 
+#endif
         if (operation == NoraOperation.ImportProfile)
         {
             if (Has(m, "unsupported key", "expected nora1", "not recognize")) return "NORA-CFG-8003";

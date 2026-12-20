@@ -15,7 +15,6 @@ internal sealed class NoraKrotSubscriptionCore : IVpnCoreProcess, INoraDiscordMo
     private readonly SemaphoreSlim _lifecycle = new(1, 1);
     private bool _verified;
     private bool _stopped;
-    private readonly bool _discord;
 
     internal NoraKrotSubscriptionCore(NoraSubscriptionServer server, Action<string> writeLog, bool discord = false)
     {
@@ -23,7 +22,6 @@ internal sealed class NoraKrotSubscriptionCore : IVpnCoreProcess, INoraDiscordMo
         var key = server.Krot ?? throw new NoraAppException("NORA-KRT-3001", "Missing KRot subscription.");
         var (config, policy) = key.Open(server);
         _server = server;
-        _discord = discord;
         var adapter = config.Tunnel.InterfaceName;
         _probe = async (timeout, ct) =>
         {
@@ -163,7 +161,7 @@ internal sealed class NoraKrotSubscriptionCore : IVpnCoreProcess, INoraDiscordMo
 
     public Task WaitForExitAsync() => _exited.Task;
 
-    internal bool HoldingRoutes => !_discord && !_stopping.IsCancellationRequested &&
+    internal bool HoldingRoutes => !_stopping.IsCancellationRequested &&
         _relay.WaitForExitAsync().IsCompleted && !_router.WaitForExitAsync().IsCompleted;
 
     private async Task ObserveExitAsync()

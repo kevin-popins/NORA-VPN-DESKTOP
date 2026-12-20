@@ -41,7 +41,7 @@
 ### Что это
 
 **NORA VPN** — клиент для Windows 10 и 11 с понятным интерфейсом и поддержкой
-подписок разных провайдеров. Добавьте подписку или свой сервер и подключитесь
+подписок разных провайдеров. Добавьте подписку или ключ и подключитесь
 одной кнопкой.
 
 Живой главный экран, карта, фотографии локаций и плавный график трафика
@@ -52,15 +52,14 @@
 - **VLESS, VMess и Trojan** — ссылки подключения, HTTPS-подписки, Base64,
   Xray JSON и Clash YAML. Для VLESS доступны Reality, TLS и XHTTP.
 - **AmneziaWG 2.0** — конфиги AmneziaWG и WireGuard-совместимого формата.
-- **KRot / Крот** — экспериментальный протокол для своего VPN-сервера
-  с управлением пользователями и учётом трафика.
+- **KRot / Крот** — ключи подключения и подписки, в том числе вместе с Xray.
 
 ### Возможности
 
 - **Фото локаций.** Карточка сервера показывает фотографию страны или города.
 - **Работа в трее.** NORA продолжает работать после закрытия окна.
 - **Эквалайзер.** Реагирует на музыку и другие звуки компьютера.
-- **Плавный Live Traffic.** График показывает изменения скорости без резких скачков.
+- **Traffic.** Текущая скорость и история последних 10 подключений.
 - **Диагностика подключения.** На странице Logs можно проверить соединение
   и получить отчёт.
 - **Автообновление подписок.** NORA обновляет подписки по расписанию и повторяет
@@ -77,15 +76,15 @@
 
 ### Что такое KRot
 
-**KRot** — экспериментальный протокол для своего сервера на VPS. Из NORA можно
-установить узел, создавать пользователей и смотреть расход трафика.
+**KRot** — протокол NORA VPN. Чтобы подключиться, добавьте ключ или подписку
+и выберите сервер KRot в списке.
 Подробности — в [описании KRot](docs/KROT.md).
 
 ### Как начать
 
-1. Скачайте [**Setup**](https://github.com/kevin-popins/NORA-VPN-DESKTOP/releases/download/0.1.0-pre.10/NORA-VPN-Setup-v0.1.0-pre.10-win-x64.exe) для установки или [**Portable**](https://github.com/kevin-popins/NORA-VPN-DESKTOP/releases/download/0.1.0-pre.10/NORA-VPN-Portable-v0.1.0-pre.10-win-x64.zip) для запуска без установки.
+1. Скачайте [**Setup**](https://github.com/kevin-popins/NORA-VPN-DESKTOP/releases/download/0.1.0-pre.11/NORA-VPN-Setup-v0.1.0-pre.11-win-x64.exe) для установки или [**Portable**](https://github.com/kevin-popins/NORA-VPN-DESKTOP/releases/download/0.1.0-pre.11/NORA-VPN-Portable-v0.1.0-pre.11-win-x64.zip) для запуска без установки.
 2. Запустите NORA VPN.
-3. На странице **Add** добавьте подписку, конфиг или свой KRot-сервер.
+3. На странице **Add** добавьте подписку, ключ или конфигурацию.
 4. Выберите сервер на странице **Servers** и нажмите Connect.
 
 [Все релизы](https://github.com/kevin-popins/NORA-VPN-DESKTOP/releases) · [Сайт NORA](https://nora.rest/)
@@ -102,7 +101,7 @@ NORA VPN распространяется по [Apache License 2.0](LICENSE).
 ### What it is
 
 **NORA VPN** is a Windows 10/11 client with clear controls and support for
-subscriptions from different providers. Add a subscription or your own server
+subscriptions from different providers. Add a subscription or connection key
 and connect with one button.
 
 A live home screen, map, location photos and smooth traffic graph
@@ -113,8 +112,7 @@ keep the connection status in view.
 - **VLESS, VMess and Trojan** — connection links, HTTPS subscriptions, Base64,
   Xray JSON and Clash YAML. VLESS supports Reality, TLS and XHTTP.
 - **AmneziaWG 2.0** — AmneziaWG and WireGuard-compatible configuration files.
-- **KRot** — an experimental protocol for your own VPN server,
-  with user management and traffic tracking.
+- **KRot** — connection keys and subscriptions, including mixed KRot/Xray lists.
 
 ### Features
 
@@ -122,7 +120,7 @@ keep the connection status in view.
 - **Tray behavior.** NORA keeps running after the window is closed.
 - **Server selection.** Choosing a server opens Home immediately.
 - **Equalizer.** Reacts to music and other sound playing on your computer.
-- **Smooth Live Traffic.** The graph shows speed changes without abrupt jumps.
+- **Traffic.** See current speeds and your last 10 completed sessions.
 - **Connection diagnostics.** Run a connection check and get a report on Logs.
 - **Automatic subscription refresh.** NORA refreshes subscriptions on schedule
   and retries after failures. Working settings are preserved if an update fails.
@@ -138,15 +136,15 @@ and attempts to restore the connection.
 
 ### What is KRot?
 
-**KRot** is an experimental protocol for your own VPN server on a VPS.
-Install a node, create users and view traffic usage from NORA.
+**KRot** is a NORA VPN protocol. Add a key or subscription and choose a KRot
+server from the list to connect.
 Read the [KRot overview](docs/KROT.md) for more.
 
 ### Getting started
 
-1. Download [**Setup**](https://github.com/kevin-popins/NORA-VPN-DESKTOP/releases/download/0.1.0-pre.10/NORA-VPN-Setup-v0.1.0-pre.10-win-x64.exe) for installation or [**Portable**](https://github.com/kevin-popins/NORA-VPN-DESKTOP/releases/download/0.1.0-pre.10/NORA-VPN-Portable-v0.1.0-pre.10-win-x64.zip) to run without installation.
+1. Download [**Setup**](https://github.com/kevin-popins/NORA-VPN-DESKTOP/releases/download/0.1.0-pre.11/NORA-VPN-Setup-v0.1.0-pre.11-win-x64.exe) for installation or [**Portable**](https://github.com/kevin-popins/NORA-VPN-DESKTOP/releases/download/0.1.0-pre.11/NORA-VPN-Portable-v0.1.0-pre.11-win-x64.zip) to run without installation.
 2. Launch NORA VPN.
-3. On **Add**, import a subscription or configuration, or add your KRot server.
+3. On **Add**, import a subscription, key or configuration.
 4. Choose a server on **Servers** and press Connect.
 
 [All releases](https://github.com/kevin-popins/NORA-VPN-DESKTOP/releases) · [NORA website](https://nora.rest/)

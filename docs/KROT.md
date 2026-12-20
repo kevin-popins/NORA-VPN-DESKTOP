@@ -2,22 +2,18 @@
 
 ## Русская версия
 
-KRot — мой экспериментальный VPN-протокол, вдохновлённый VLESS и AmneziaWG.
-Я сделал его для личного VPN-сервера: в NORA можно установить узел на VPS,
-создавать пользователей и отслеживать, сколько трафика они потребили.
+KRot — протокол NORA VPN. На странице **Add** вставьте ключ KRot или ссылку
+на подписку. В **Servers** выберите сервер KRot и нажмите **Connect**.
 
-В KRot я использую аутентифицированный TLS/TCP cover-профиль, шифрование
-сеанса, проверку свежести bootstrap, защиту от повторов, возобновление сеанса
-и временную защиту от IPv6-утечек на Windows. Статус `Connected` появляется
-только после проверки DNS и HTTPS-трафика через туннель.
+В одной подписке могут быть серверы KRot и Xray. При обновлении NORA
+сохраняет порядок провайдера. На странице **Traffic** доступны текущая
+скорость, объём данных и история последних 10 завершённых сеансов.
 
 ## English version
 
-KRot is my experimental VPN protocol inspired by VLESS and AmneziaWG. I built
-it for a personal VPN server: install a node on a VPS, create users, and keep
-track of how much traffic they use from NORA.
+KRot is a NORA VPN protocol. Paste your KRot key or subscription URL on
+**Add**. Choose a KRot server on **Servers** and press **Connect**.
 
-In KRot I use an authenticated TLS/TCP cover profile, session encryption,
-bootstrap freshness and replay checks, session resumption, and temporary
-Windows IPv6-leak protection. `Connected` is shown only after DNS and HTTPS
-traffic have been verified through the tunnel.
+A subscription can include both KRot and Xray servers. NORA keeps the
+provider’s order on refresh. Open **Traffic** to see current speeds, data
+usage and your last 10 completed sessions.

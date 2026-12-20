@@ -81,6 +81,9 @@ internal sealed class NoraSubscriptionServer
     public int OutboundCount { get; set; }
     public int RuleCount { get; set; }
     public string RawConfigJson { get; set; } = "";
+    // Local routing context from the complete provider config. The selected
+    // transport's raw JSON and legacy entry identity remain unchanged.
+    public Dictionary<string, string> RoutingOutboundProtocols { get; set; } = new(StringComparer.Ordinal);
     public string SourceLink { get; set; } = "";
     [System.Text.Json.Serialization.JsonIgnore(Condition = System.Text.Json.Serialization.JsonIgnoreCondition.WhenWritingNull)]
     public NoraKrotSubscription? Krot { get; set; }
@@ -742,7 +745,7 @@ internal static class NoraSubscriptionStore
     // Reads the routing intent baked into a provider Xray config (the `routing.rules`
     // block). Returns null when there are no usable split rules, so the caller keeps
     // the plain full-tunnel behavior.
-    public static NoraRoutePolicy? ParseXrayRoutingPolicy(string rawConfigJson)
+    public static NoraRoutePolicy? ParseXrayRoutingPolicy(string rawConfigJson, IReadOnlyDictionary<string, string>? outboundProtocols = null)
     {
         if (string.IsNullOrWhiteSpace(rawConfigJson))
             return null;
@@ -751,13 +754,24 @@ internal static class NoraSubscriptionStore
             var root = JsonNode.Parse(rawConfigJson)?.AsObject();
             if (root?["routing"]?["rules"] is not JsonArray rules)
                 return null;
+            var actualProtocols = outboundProtocols is null ? null : ReadRoutingOutboundProtocols(root);
+            if (actualProtocols is not null)
+                foreach (var pair in outboundProtocols!) actualProtocols[pair.Key] = pair.Value;
             var policy = new NoraRoutePolicy();
             foreach (var node in rules)
             {
                 if (node is not JsonObject rule)
                     continue;
                 var tag = (rule["outboundTag"]?.GetValue<string>() ?? "").Trim();
-                var bucket = ClassifyOutboundTag(tag);
+                var bucket = actualProtocols is not null && actualProtocols.TryGetValue(tag, out var protocol)
+                    ? protocol.ToLowerInvariant() switch
+                    {
+                        "freedom" => NoraRouteBucket.Direct,
+                        "blackhole" => NoraRouteBucket.Block,
+                        "vless" or "vmess" or "trojan" or "socks" or "http" or "shadowsocks" => NoraRouteBucket.Proxy,
+                        _ => (NoraRouteBucket?)null
+                    }
+                    : ClassifyOutboundTag(tag);
                 if (bucket is null && !HasProtocol(rule, "bittorrent"))
                     continue;
 
@@ -789,6 +803,19 @@ internal static class NoraSubscriptionStore
     }
 
     private enum NoraRouteBucket { Direct, Proxy, Block }
+
+    private static Dictionary<string, string> ReadRoutingOutboundProtocols(JsonObject root)
+    {
+        var result = new Dictionary<string, string>(StringComparer.Ordinal);
+        if (root["outbounds"] is not JsonArray outbounds || root["routing"]?["rules"] is not JsonArray rules) return result;
+        var referenced = rules.OfType<JsonObject>().Select(rule => NodeString(rule["outboundTag"]).Trim()).ToHashSet(StringComparer.Ordinal);
+        foreach (var outbound in outbounds.OfType<JsonObject>())
+        {
+            var tag = NodeString(outbound["tag"]).Trim();
+            if (referenced.Contains(tag)) result[tag] = NodeString(outbound["protocol"]);
+        }
+        return result;
+    }
 
     private static NoraRouteBucket? ClassifyOutboundTag(string tag)
     {
@@ -873,19 +900,88 @@ internal static class NoraSubscriptionStore
             rule["ip_cidr"] = StringArray(matchers.IpCidrs.Distinct());
     }
 
+    private sealed record PolicyAtom(string Key, string Value);
+    private sealed record PolicyChoice(PolicyAtom Match, string Target, string Strategy = "", bool ProviderScope = false);
+
+    private static IEnumerable<PolicyAtom> PolicyAtoms(NoraRouteMatchers matchers, bool dnsOnly = false)
+    {
+        foreach (var value in matchers.Domains.Distinct()) yield return new("domain", value);
+        foreach (var value in matchers.DomainSuffixes.Distinct()) yield return new("domain_suffix", value);
+        foreach (var value in matchers.DomainKeywords.Distinct()) yield return new("domain_keyword", value);
+        foreach (var value in matchers.DomainRegexes.Distinct()) yield return new("domain_regex", value);
+        if (!dnsOnly) foreach (var value in matchers.IpCidrs.Distinct()) yield return new("ip_cidr", value);
+    }
+
+    private static bool SameAtom(PolicyAtom first, PolicyAtom second)
+        => first.Key == second.Key && first.Value.Equals(second.Value, StringComparison.OrdinalIgnoreCase);
+
+    // Used only for bounded domain-ancestor lookup, not an all-pairs rule sort.
+    private static bool StrictlyCovers(PolicyAtom broad, PolicyAtom narrow)
+    {
+        if (SameAtom(broad, narrow)) return false;
+        if (broad.Key == "domain_regex" && IsCatchAllDnsPattern(broad.Value))
+            return narrow.Key != "domain_regex" || !IsCatchAllDnsPattern(narrow.Value);
+        if (broad.Key == "ip_cidr" && broad.Value == "0.0.0.0/0" && narrow.Key != "ip_cidr") return true;
+        if (broad.Key == "ip_cidr" && narrow.Key == "ip_cidr")
+        {
+            var parts = narrow.Value.Split('/');
+            return parts.Length == 2 && int.TryParse(parts[1], out var prefix) &&
+                IPNetwork.TryParse(broad.Value, out var network) && prefix > network.PrefixLength &&
+                IPAddress.TryParse(parts[0], out var address) && network.Contains(address);
+        }
+        if (broad.Key != "domain_suffix" || narrow.Key is not ("domain" or "domain_suffix")) return false;
+        var host = narrow.Value.TrimStart('.');
+        if (broad.Value.StartsWith('.'))
+            return host.EndsWith(broad.Value, StringComparison.OrdinalIgnoreCase) ||
+                narrow.Key == "domain_suffix" && narrow.Value.StartsWith('.') && narrow.Value.Equals(broad.Value, StringComparison.OrdinalIgnoreCase);
+        return host.Equals(broad.Value, StringComparison.OrdinalIgnoreCase) || host.EndsWith("." + broad.Value, StringComparison.OrdinalIgnoreCase);
+    }
+
+    private static (int Category, int Specificity) ChoiceRank(PolicyChoice choice, bool dns)
+    {
+        var atom = choice.Match;
+        if (atom.Key == "domain_regex" && IsCatchAllDnsPattern(atom.Value)) return (0, 0);
+        if (atom.Key is "domain" or "domain_suffix")
+            return (3, atom.Value.TrimStart('.').Count(character => character == '.') * 2 + (atom.Key == "domain" ? 1 : 0));
+        if (atom.Key == "ip_cidr")
+        {
+            var slash = atom.Value.LastIndexOf('/');
+            var prefix = slash >= 0 && int.TryParse(atom.Value[(slash + 1)..], out var parsed) ? parsed : 0;
+            return prefix == 0 ? (0, 0) : (1, prefix);
+        }
+        // Preserve opaque explicit provider regexp/keyword DNS overrides. Do
+        // not attempt regexp-language containment or reclassify their meaning.
+        return (dns && choice.ProviderScope ? 4 : 2, 0);
+    }
+
+    private static void AppendChoices(JsonArray rules, IEnumerable<PolicyChoice> source, string action, string? targetKey = null, bool dns = false)
+    {
+        // LINQ's stable sort preserves existing tie order. Group only adjacent
+        // identical actions/targets/types, retaining first-match semantics.
+        PolicyChoice? previous = null;
+        JsonArray? values = null;
+        foreach (var choice in source.OrderByDescending(choice => ChoiceRank(choice, dns)))
+        {
+            if (previous is null || previous.Match.Key != choice.Match.Key || previous.Target != choice.Target || previous.Strategy != choice.Strategy)
+            {
+                values = new JsonArray();
+                var rule = new JsonObject { [choice.Match.Key] = values, ["action"] = action };
+                if (targetKey is not null) rule[targetKey] = choice.Target;
+                if (choice.Strategy.Length > 0) rule["strategy"] = choice.Strategy;
+                rules.Add(rule);
+            }
+            values!.Add(choice.Match.Value);
+            previous = choice;
+        }
+    }
+
     // Emits sing-box route rules for a provider policy: explicit blocks first,
     // then the narrow Roblox UDP false-positive exception and BitTorrent block,
     // then direct and explicit proxy. The caller keeps `final=proxy`, so anything
     // unmatched still goes through the VPN.
     private static void AppendPolicyRouteRules(JsonArray rules, NoraRoutePolicy policy)
     {
-        if (!policy.Block.IsEmpty)
-        {
-            var rule = new JsonObject();
-            AddMatchers(rule, policy.Block);
-            rule["action"] = "reject";
-            rules.Add(rule);
-        }
+        AppendChoices(rules, PolicyAtoms(policy.Block).Select(atom => new PolicyChoice(atom, "")), "reject");
         if (policy.BlockBittorrent)
         {
             rules.Add(new JsonObject
@@ -897,58 +993,61 @@ internal static class NoraSubscriptionStore
             });
             rules.Add(new JsonObject { ["protocol"] = new JsonArray("bittorrent"), ["action"] = "reject" });
         }
-        if (!policy.Direct.IsEmpty)
-        {
-            var rule = new JsonObject();
-            AddMatchers(rule, policy.Direct);
-            rule["action"] = "route";
-            rule["outbound"] = "direct";
-            rules.Add(rule);
-        }
-        if (!policy.Proxy.IsEmpty)
-        {
-            var rule = new JsonObject();
-            AddMatchers(rule, policy.Proxy);
-            rule["action"] = "route";
-            rule["outbound"] = "proxy";
-            rules.Add(rule);
-        }
+        var choices = new List<PolicyChoice>();
+        choices.AddRange(PolicyAtoms(policy.Direct).Select(atom => new PolicyChoice(atom, "direct")));
+        choices.AddRange(PolicyAtoms(policy.Proxy).Select(atom => new PolicyChoice(atom, "proxy")));
+        AppendChoices(rules, choices, "route", "outbound");
     }
 
     // Block DNS before querying a resolver; direct domains use the local resolver
     // so their answers match the same regional egress as their connection.
-    private static void AppendDomainDnsRule(JsonArray rules, NoraRouteMatchers matchers, string? server)
-    {
-        if (matchers.Domains.Count == 0 && matchers.DomainSuffixes.Count == 0 &&
-            matchers.DomainKeywords.Count == 0 && matchers.DomainRegexes.Count == 0) return;
-        var rule = new JsonObject();
-        if (matchers.Domains.Count > 0) rule["domain"] = StringArray(matchers.Domains.Distinct());
-        if (matchers.DomainSuffixes.Count > 0) rule["domain_suffix"] = StringArray(matchers.DomainSuffixes.Distinct());
-        if (matchers.DomainKeywords.Count > 0) rule["domain_keyword"] = StringArray(matchers.DomainKeywords.Distinct());
-        if (matchers.DomainRegexes.Count > 0) rule["domain_regex"] = StringArray(matchers.DomainRegexes.Distinct());
-        rule["action"] = server is null ? "reject" : "route";
-        if (server is not null) rule["server"] = server;
-        rules.Add(rule);
-    }
-
     private static bool IsCatchAllDnsPattern(string expression)
         => expression is "" or ".*" or "^.*$" or "^.*" or ".+" or "^.+$";
 
-    private static void AppendProviderDnsRules(JsonArray rules, NoraNormalizedDnsPolicy provider, bool catchAll)
+    private static void AppendOrderedDnsRules(JsonArray rules, NoraNormalizedDnsPolicy provider, NoraRoutePolicy? policy)
     {
+        if (policy is not null)
+            AppendChoices(rules, PolicyAtoms(policy.Block, dnsOnly: true).Select(atom => new PolicyChoice(atom, "")), "reject", dns: true);
+        var providerChoices = new List<PolicyChoice>();
         foreach (var item in provider.Servers.Where(item => !item.Domains.IsEmpty))
+            foreach (var atom in PolicyAtoms(item.Domains, dnsOnly: true)) providerChoices.Add(new(atom, item.Tag, item.Strategy, ProviderScope: true));
+        var lookup = new Dictionary<string, PolicyChoice>(StringComparer.OrdinalIgnoreCase);
+        PolicyChoice? catchAll = null;
+        foreach (var choice in providerChoices)
         {
-            var rule = new JsonObject();
-            if (!catchAll) AddMatchers(rule, item.Domains);
-            var expressions = item.Domains.DomainRegexes.Where(expression => IsCatchAllDnsPattern(expression) == catchAll).ToArray();
-            if (expressions.Length > 0) rule["domain_regex"] = StringArray(expressions);
-            else rule.Remove("domain_regex");
-            if (rule.Count == 0) continue;
-            rule["action"] = "route";
-            rule["server"] = item.Tag;
-            if (!string.IsNullOrWhiteSpace(item.Strategy)) rule["strategy"] = item.Strategy;
-            rules.Add(rule);
+            if (choice.Match.Key is "domain" or "domain_suffix") lookup.TryAdd(choice.Match.Key + ":" + choice.Match.Value, choice);
+            else if (choice.Match.Key == "domain_regex" && IsCatchAllDnsPattern(choice.Match.Value)) catchAll ??= choice;
         }
+        PolicyChoice? ProviderFor(PolicyAtom atom)
+        {
+            PolicyChoice? best = null;
+            if ((atom.Key is "domain" or "domain_suffix") && atom.Value.Length <= 254)
+            {
+                var host = atom.Value.TrimStart('.');
+                if (atom.Key == "domain") lookup.TryGetValue("domain:" + host, out best);
+                for (var suffix = host; suffix.Length > 0;)
+                {
+                    foreach (var key in new[] { "domain_suffix:" + suffix, "domain_suffix:." + suffix })
+                        if (lookup.TryGetValue(key, out var candidate) && (SameAtom(candidate.Match, atom) || StrictlyCovers(candidate.Match, atom)) &&
+                            (best is null || ChoiceRank(candidate, true).CompareTo(ChoiceRank(best, true)) > 0)) best = candidate;
+                    var dot = suffix.IndexOf('.');
+                    if (dot < 0) break;
+                    suffix = suffix[(dot + 1)..];
+                }
+            }
+            return best ?? catchAll;
+        }
+        var choices = new List<PolicyChoice>(providerChoices);
+        if (policy is not null)
+        {
+            choices.AddRange(PolicyAtoms(policy.Direct, dnsOnly: true).Select(atom => new PolicyChoice(atom, "local")));
+            foreach (var atom in PolicyAtoms(policy.Proxy, dnsOnly: true))
+            {
+                var matchingProvider = ProviderFor(atom);
+                choices.Add(new(atom, matchingProvider?.Target ?? provider.DefaultServer?.Tag ?? "nora-secure-fallback", matchingProvider?.Strategy ?? ""));
+            }
+        }
+        AppendChoices(rules, choices, "route", "server", dns: true);
     }
 
     private sealed class NoraNormalizedDnsServer
@@ -974,7 +1073,7 @@ internal static class NoraSubscriptionStore
         if (server.Krot is not null)
             return new NoraDnsPolicyDescription(NoraDnsPolicySource.Provider, true, true, "KRot DNS through VPN, local DNS for direct domains");
         var provider = ParseProviderDnsPolicy(server.RawConfigJson);
-        var split = ParseXrayRoutingPolicy(server.RawConfigJson)?.Direct is { } direct &&
+        var split = ParseXrayRoutingPolicy(server.RawConfigJson, server.RoutingOutboundProtocols)?.Direct is { } direct &&
                     (direct.Domains.Count > 0 || direct.DomainSuffixes.Count > 0 ||
                      direct.DomainKeywords.Count > 0 || direct.DomainRegexes.Count > 0);
         var source = provider.DefaultServer is null
@@ -1028,10 +1127,7 @@ internal static class NoraSubscriptionStore
         var rules = new JsonArray();
         // Preserve explicit provider DNS scopes, but never let a generic DNS
         // catch-all preempt regional/direct DNS or an explicit domain reject.
-        if (routePolicy is not null) AppendDomainDnsRule(rules, routePolicy.Block, null);
-        AppendProviderDnsRules(rules, provider, catchAll: false);
-        if (routePolicy is not null) AppendDomainDnsRule(rules, routePolicy.Direct, "local");
-        AppendProviderDnsRules(rules, provider, catchAll: true);
+        AppendOrderedDnsRules(rules, provider, routePolicy);
         if (rules.Count > 0)
             dns["rules"] = rules;
         return dns;
@@ -1203,7 +1299,7 @@ internal static class NoraSubscriptionStore
         string tunInterfaceName = "NORA-Xray")
     {
         if (server is not null) RequireCurrentTransportEntry(server);
-        var policy = server is null ? null : ParseXrayRoutingPolicy(server.RawConfigJson);
+        var policy = server is null ? null : ParseXrayRoutingPolicy(server.RawConfigJson, server.RoutingOutboundProtocols);
 
         var dns = BuildTunDns(server, policy);
 
@@ -1507,7 +1603,7 @@ internal static class NoraSubscriptionStore
     public static string BuildSingBoxConfig(NoraSubscriptionServer server)
     {
         RequireCurrentTransportEntry(server);
-        var policy = ParseXrayRoutingPolicy(server.RawConfigJson);
+        var policy = ParseXrayRoutingPolicy(server.RawConfigJson, server.RoutingOutboundProtocols);
         var routeRules = new JsonArray
         {
             new JsonObject { ["action"] = "sniff" },
@@ -1534,8 +1630,7 @@ internal static class NoraSubscriptionStore
             ["outbounds"] = new JsonArray
             {
                 BuildVlessOutbound(server),
-                new JsonObject { ["type"] = "direct", ["tag"] = "direct" },
-                new JsonObject { ["type"] = "block", ["tag"] = "block" }
+                new JsonObject { ["type"] = "direct", ["tag"] = "direct" }
             },
             ["route"] = new JsonObject
             {
@@ -1551,27 +1646,6 @@ internal static class NoraSubscriptionStore
 
     private static JsonObject BuildVlessOutbound(NoraSubscriptionServer server)
     {
-        var reality = new JsonObject
-        {
-            ["enabled"] = true,
-            ["public_key"] = server.PublicKey,
-            ["short_id"] = server.ShortId
-        };
-        if (!string.IsNullOrWhiteSpace(server.SpiderX))
-            reality["spider_x"] = server.SpiderX;
-
-        var tls = new JsonObject
-        {
-            ["enabled"] = true,
-            ["server_name"] = server.Sni,
-            ["utls"] = new JsonObject
-            {
-                ["enabled"] = true,
-                ["fingerprint"] = string.IsNullOrWhiteSpace(server.Fingerprint) ? "firefox" : server.Fingerprint
-            },
-            ["reality"] = reality
-        };
-
         var outbound = new JsonObject
         {
             ["type"] = "vless",
@@ -1579,9 +1653,33 @@ internal static class NoraSubscriptionStore
             ["server"] = server.Host,
             ["server_port"] = server.Port,
             ["uuid"] = server.Uuid,
-            ["network"] = string.IsNullOrWhiteSpace(server.Network) ? "tcp" : server.Network,
-            ["tls"] = tls
+            ["network"] = string.IsNullOrWhiteSpace(server.Network) ? "tcp" : server.Network
         };
+        if (server.Security.Equals("tls", StringComparison.OrdinalIgnoreCase) || server.Security.Equals("reality", StringComparison.OrdinalIgnoreCase))
+        {
+            var tls = new JsonObject
+            {
+                ["enabled"] = true,
+                ["server_name"] = server.Sni,
+                ["utls"] = new JsonObject
+                {
+                    ["enabled"] = true,
+                    ["fingerprint"] = string.IsNullOrWhiteSpace(server.Fingerprint) ? "firefox" : server.Fingerprint
+                }
+            };
+            if (server.Security.Equals("reality", StringComparison.OrdinalIgnoreCase))
+            {
+                var reality = new JsonObject
+                {
+                    ["enabled"] = true, ["public_key"] = server.PublicKey, ["short_id"] = server.ShortId
+                };
+                if (!string.IsNullOrWhiteSpace(server.SpiderX)) reality["spider_x"] = server.SpiderX;
+                tls["reality"] = reality;
+            }
+            outbound["tls"] = tls;
+        }
+        else if (!string.IsNullOrWhiteSpace(server.Security) && !server.Security.Equals("none", StringComparison.OrdinalIgnoreCase))
+            throw new NoraAppException("NORA-SUB-4003", "The selected VLESS security mode is not supported by this configuration backend.");
         if (!string.IsNullOrWhiteSpace(server.Flow))
             outbound["flow"] = server.Flow;
         return outbound;
@@ -2324,8 +2422,8 @@ internal static class NoraSubscriptionStore
                                   providerResolvers[1].GetProperty("server").GetString() == "1.1.1.1" &&
                                   providerResolvers.Where(item => item.GetProperty("tag").GetString() != "local")
                                       .All(item => item.GetProperty("detour").GetString() == "proxy") &&
-                                  providerRules[0].GetProperty("server").GetString() == "provider-dns-1" &&
-                                  providerRules[1].GetProperty("server").GetString() == "local" &&
+                                  providerRules.Any(rule => RuleString(rule, "server") == "provider-dns-1" && RuleContains(rule, "domain", "provider-only.test")) &&
+                                  providerRules.Any(rule => RuleString(rule, "server") == "local" && RuleContains(rule, "domain", "direct-provider.test")) &&
                                   fallbackTun.RootElement.GetProperty("dns").GetProperty("final").GetString() == "nora-secure-fallback" &&
                                   !fallbackTunText.Contains("1.1.1.1", StringComparison.Ordinal) &&
                                   !fallbackTunText.Contains("8.8.8.8", StringComparison.Ordinal) &&
@@ -2893,7 +2991,7 @@ internal static class NoraSubscriptionStore
         return sub;
     }
 
-    private static bool ValidateXrayConfigSyntax(string json)
+    internal static bool ValidateXrayConfigSyntax(string json)
     {
         var executable = XrayPath();
         if (!File.Exists(executable))
@@ -3007,7 +3105,10 @@ internal static class NoraSubscriptionStore
     }
 
     internal static bool SameRuntimeConnection(NoraSubscriptionServer first, NoraSubscriptionServer second)
-        => string.Equals(RuntimeIdentity(first), RuntimeIdentity(second), StringComparison.Ordinal);
+        => string.Equals(RuntimeIdentity(first), RuntimeIdentity(second), StringComparison.Ordinal) &&
+           (first.Krot is not null || second.Krot is not null ||
+            string.Equals(RoutePolicyIdentity(first.RawConfigJson, first.RoutingOutboundProtocols),
+                RoutePolicyIdentity(second.RawConfigJson, second.RoutingOutboundProtocols), StringComparison.Ordinal));
 
     internal static string RuntimeIdentity(NoraSubscriptionServer server)
     {
@@ -3059,9 +3160,9 @@ internal static class NoraSubscriptionStore
         }
     }
 
-    private static string RoutePolicyIdentity(string rawConfigJson)
+    private static string RoutePolicyIdentity(string rawConfigJson, IReadOnlyDictionary<string, string>? outboundProtocols = null)
     {
-        var policy = ParseXrayRoutingPolicy(rawConfigJson);
+        var policy = ParseXrayRoutingPolicy(rawConfigJson, outboundProtocols);
         if (policy is null)
             return "";
 
@@ -3112,6 +3213,7 @@ internal static class NoraSubscriptionStore
                 rejectedEntry();
                 continue;
             }
+            var actualProtocols = ReadRoutingOutboundProtocols(JsonNode.Parse(cfg.GetRawText())!.AsObject());
             foreach (var outbound in outbounds.EnumerateArray())
             {
                 var outboundProtocol = Str(outbound, "protocol");
@@ -3119,7 +3221,10 @@ internal static class NoraSubscriptionStore
                     outboundProtocol.Equals("trojan", StringComparison.OrdinalIgnoreCase))
                 {
                     if (ParseXrayNonVlessOutbound(cfg, outbound, outboundProtocol.ToLowerInvariant(), title, index) is { } parsed)
+                    {
+                        parsed.RoutingOutboundProtocols = actualProtocols;
                         yield return parsed;
+                    }
                     else
                         rejectedEntry();
                     continue;
@@ -3168,7 +3273,8 @@ internal static class NoraSubscriptionStore
                     InboundCount = CountArray(cfg, "inbounds"),
                     OutboundCount = CountArray(cfg, "outbounds"),
                     RuleCount = cfg.TryGetProperty("routing", out var routing) ? CountArray(routing, "rules") : 0,
-                    RawConfigJson = SelectedOutboundConfig(cfg, outbound)
+                    RawConfigJson = SelectedOutboundConfig(cfg, outbound),
+                    RoutingOutboundProtocols = actualProtocols
                 };
             }
         }
@@ -3755,7 +3861,7 @@ internal static class NoraSubscriptionStore
     private static string First(params string[] values)
         => values.FirstOrDefault(v => !string.IsNullOrWhiteSpace(v)) ?? "";
 
-    private static string GuessCountry(string name, string host)
+    internal static string GuessCountry(string name, string host)
     {
         if (NoraDisplayRegion.HasAntarcticaName(name))
             return NoraDisplayRegion.AntarcticaCountry;
@@ -4268,7 +4374,7 @@ internal sealed class XrayCoreProcess(NoraSubscriptionServer server, Action<stri
         if (!IPAddress.TryParse(server.Host, out _))
             log($"[xray] endpoint DNS pool pinned: {endpointAddresses.Count} IPv4 address(es) for this session");
 
-        var routePolicy = NoraSubscriptionStore.ParseXrayRoutingPolicy(server.RawConfigJson);
+        var routePolicy = NoraSubscriptionStore.ParseXrayRoutingPolicy(server.RawConfigJson, server.RoutingOutboundProtocols);
         var dnsPolicy = NoraSubscriptionStore.DescribeDnsPolicy(server);
         log($"DNS routing: source={dnsPolicy.Source.ToString().ToLowerInvariant()}; provider_entries={dnsPolicy.UsesProviderDns}; split={dnsPolicy.UsesDirectSplit}");
         if (discordMode)

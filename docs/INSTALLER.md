@@ -30,7 +30,7 @@ The preservation contract covers:
 - `profiles\` and `external-profiles\`;
 - `state.json` and the selected profile path;
 - `ui-preferences.json` and the tray-notice choice;
-- `discord-mode.json`, `managed-secrets.json` and pending installs.
+- `discord-mode.json`, `traffic-history.json` and the rolling journal under `logs\`.
 
 Default uninstall removes binaries and shortcuts but keeps the entire user data
 directory. Permanent data removal is a separate explicit confirmation; its

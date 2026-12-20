@@ -14,7 +14,7 @@ internal static class NvpClientRecoverySelfTests
         try
         {
             RunAsync().GetAwaiter().GetResult();
-            output.WriteLine("CLIENT RECOVERY PASS: two long offline cycles; expired/no ticket -> authenticated fresh channel; same fake TUN/routes; bounded first TLS; no auth retry; Stop/backoff/stalled/late attach cancelled; no runtime networking");
+            output.WriteLine("CLIENT RECOVERY PASS: long offline cycles; bounded packet replay; single drained opener; terminal peer-stop; atomic stopped-channel gate; bounded first TLS; standalone lifecycle/fail-closed routing; no runtime networking");
             return 0;
         }
         catch (Exception exception) { output.WriteLine("CLIENT RECOVERY FAIL: " + exception.GetType().Name + ": " + exception.Message); return 1; }
@@ -118,13 +118,212 @@ internal static class NvpClientRecoverySelfTests
             }
             await enteredTls.Task.WaitAsync(TimeSpan.FromSeconds(2));
             stop.Cancel();
-            await Cancelled(pending);
+            Require(!pending.IsCompleted, "cancelled opener remains owned until its work settles");
             releaseTls.TrySetResult(new FakeChannel(6));
+            await Cancelled(pending);
             await Cancelled(unfinished!);
             Require(state.Attachments == attachments && ReferenceEquals(state.Tun, originalTun) && tunCreations == 1 && routeApplications == 1,
                 "stalled TLS cannot attach or reconfigure after Stop");
         }
+
+        await VerifyPacketReplayAsync();
+        await VerifyDrainedOpenersAsync();
+        await VerifyTerminalPeerStopAsync();
+#if WINDOWS
+        await VerifyStandaloneLifecycleAsync();
+        VerifyWindowsServerCommands();
+#endif
     }
+
+    private static async Task VerifyPacketReplayAsync()
+    {
+        var channel = 1;
+        var sends = 0;
+        var recoveries = 0;
+        var delivered = await NvpClientRecovery.SendWithRecoveryAsync<int>(_ => ValueTask.FromResult(channel),
+            (_, _) => { sends++; throw new IOException("fixture channel lost"); },
+            (_, _, _) => { recoveries++; channel++; return Task.FromResult(true); }, CancellationToken.None);
+        Require(!delivered && sends == 2 && recoveries == 2 && channel == 3,
+            "second write loss recovers for future traffic without a third replay or session stop");
+        delivered = await NvpClientRecovery.SendWithRecoveryAsync<int>(_ => ValueTask.FromResult(channel),
+            (_, _) => { sends++; return Task.CompletedTask; }, (_, _, _) => throw new InvalidOperationException("unexpected recovery"), CancellationToken.None);
+        Require(delivered && sends == 3 && recoveries == 2, "subsequent packet uses the recovered channel");
+        Require(!NvpClientRecovery.IsTerminalFailure(new ObjectDisposedException("old-channel")),
+            "peer disposal of the old transport is transient");
+        using var stop = new CancellationTokenSource();
+        var stoppedSends = 0;
+        await Cancelled(NvpClientRecovery.SendWithRecoveryAsync<int>(_ => ValueTask.FromResult(1),
+            (_, _) => { stoppedSends++; throw new IOException("fixture offline"); },
+            (_, _, _) => { stop.Cancel(); return Task.FromResult(true); }, stop.Token));
+        Require(stoppedSends == 1, "Stop during recovery prevents replay of the pending packet");
+    }
+
+    private static async Task VerifyDrainedOpenersAsync()
+    {
+        var running = 0;
+        var maximumRunning = 0;
+        var calls = 0;
+        var result = await NvpClientRecovery.RecoverAsync(async token =>
+        {
+            calls++;
+            maximumRunning = Math.Max(maximumRunning, Interlocked.Increment(ref running));
+            try
+            {
+                if (calls == 1)
+                {
+                    // Simulate an abortable TLS operation that reports a local
+                    // cancellation as AuthenticationException after unwinding.
+                    try { await Task.Delay(Timeout.InfiniteTimeSpan, token); }
+                    catch (OperationCanceledException)
+                    {
+                        await Task.Delay(20);
+                        throw new AuthenticationException("fixture local socket abort");
+                    }
+                }
+            }
+            finally { Interlocked.Decrement(ref running); }
+        }, _ => { }, CancellationToken.None, attemptTimeout: TimeSpan.FromMilliseconds(20), delay: (_, _) => Task.CompletedTask);
+        Require(result && calls == 2 && maximumRunning == 1 && running == 0,
+            "timeout drains one opener before retry and local TLS abort is not a certificate refusal");
+
+        var aborted = 0;
+        var released = new TaskCompletionSource<FakeChannel>(TaskCreationOptions.RunContinuationsAsynchronously);
+        await Cancelled(NvpClientRecovery.OpenBoundedAsync(_ => released.Task, CancellationToken.None, TimeSpan.FromMilliseconds(20),
+            abort: () => { Interlocked.Increment(ref aborted); released.TrySetResult(new FakeChannel(7)); }));
+        Require(aborted == 1, "first TLS deadline aborts its owned transport and rejects late success");
+
+        var lifetime = new NvpClientRecovery.ChannelLifetime();
+        var effects = 0;
+        lifetime.Stop();
+        await Cancelled(Task.Run(() => NvpClientRecovery.AttachAuthenticatedChannel(new FakeChannel(8), null, false,
+            CancellationToken.None, (_, _) => effects++, lifetime)));
+        Require(effects == 0, "Stop blocks attachment even when the caller token has not yet been cancelled");
+    }
+
+    private static async Task VerifyTerminalPeerStopAsync()
+    {
+        using var stop = new CancellationTokenSource();
+        var attempts = 0;
+        var recovered = await NvpClientRecovery.RecoverAsync(_ =>
+        {
+            attempts++;
+            throw new AuthenticationException("fixture rejected channel");
+        }, _ => { }, stop.Token);
+        Require(!recovered && attempts == 1, "terminal owner refuses recovery");
+        stop.Cancel();
+        await Cancelled(NvpClientRecovery.RecoverAsync(_ =>
+        {
+            attempts++;
+            return Task.CompletedTask;
+        }, _ => { }, stop.Token));
+        Require(attempts == 1, "stopped peer direction cannot start another authentication attempt");
+    }
+
+#if WINDOWS
+    private static async Task VerifyStandaloneLifecycleAsync()
+    {
+        var timeout = TimeSpan.FromSeconds(2);
+        var relay = new FakeCore();
+        var router = new FakeCore();
+        var probeEntered = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var session = new NoraDiscordKrotCoreProcess(relay, router, async (_, token) =>
+        {
+            probeEntered.TrySetResult();
+            await Task.Delay(Timeout.InfiniteTimeSpan, token);
+        });
+        var starting = session.StartAsync(timeout);
+        await probeEntered.Task.WaitAsync(timeout);
+        await session.StopAsync(timeout).WaitAsync(timeout);
+        await Cancelled(starting);
+        Require(!router.Started && relay.Stops == 1 && router.Stops == 1,
+            "Stop during standalone probe prevents a late router start and cleans each child once");
+
+        relay = new FakeCore(stallStart: true);
+        router = new FakeCore();
+        session = new NoraDiscordKrotCoreProcess(relay, router, (_, _) => Task.CompletedTask);
+        starting = session.StartAsync(timeout);
+        await relay.StartEntered.Task.WaitAsync(timeout);
+        await session.StopAsync(timeout).WaitAsync(timeout);
+        await Cancelled(starting);
+        Require(!router.Started && relay.Stops == 1, "cancelled relay readiness is drained before Disconnect completes");
+
+        relay = new FakeCore(); router = new FakeCore(stallStart: true);
+        session = new NoraDiscordKrotCoreProcess(relay, router, (_, _) => Task.CompletedTask);
+        starting = session.StartAsync(timeout);
+        await router.StartEntered.Task.WaitAsync(timeout);
+        await session.StopAsync(timeout).WaitAsync(timeout);
+        await Cancelled(starting);
+        Require(relay.Stops == 1 && router.Stops == 1 && !session.HoldingRoutes,
+            "Stop during router readiness drains startup and cleans the pair once");
+
+        relay = new FakeCore(); router = new FakeCore();
+        session = new NoraDiscordKrotCoreProcess(relay, router, (_, _) => Task.CompletedTask);
+        await session.StartAsync(timeout);
+        relay.Exit();
+        await session.WaitForExitAsync().WaitAsync(timeout);
+        Require(session.HoldingRoutes && router.Stops == 0, "relay loss retains standalone interception");
+        await Task.WhenAll(session.StopAsync(timeout), session.StopAsync(timeout)).WaitAsync(timeout);
+        Require(!session.HoldingRoutes && relay.Stops == 1 && router.Stops == 1, "manual disconnect has one paired cleanup");
+
+        relay = new FakeCore(); router = new FakeCore();
+        session = new NoraDiscordKrotCoreProcess(relay, router, (_, _) => Task.CompletedTask);
+        await session.StartAsync(timeout);
+        router.Exit();
+        await relay.WaitForExitAsync().WaitAsync(timeout);
+        Require(relay.Stops == 1 && !session.HoldingRoutes, "router loss stops its owned relay");
+    }
+
+    private static void VerifyWindowsServerCommands()
+    {
+        var originalError = Console.Error;
+        using var error = new StringWriter();
+        try
+        {
+            Console.SetError(error);
+            foreach (var arguments in new string[][]
+            {
+                ["server", "must-not-be-opened:*.json"], ["users-sync", "must-not-be-opened:*.json"],
+                ["user-add", "must-not-be-opened:*.json", "must-not-be-read:*.json"],
+                ["user-disable", "must-not-be-opened:*.json", "fixture-user"], ["krot-management-selftest"],
+                ["SERVER", "must-not-be-opened:*.json"]
+            })
+                Require(Program.Main(arguments) == 2,
+                    "Windows rejects server management before parsing any path");
+            Require(!Program.IsWindowsServerCommand("client") && !Program.IsWindowsServerCommand("client-selective"),
+                "existing Windows client commands remain enabled");
+            Require(typeof(Program).Assembly.GetType("Nvp.NvpServer") is null &&
+                    typeof(Program).Assembly.GetType("Nvp.NvpProfileStore") is null,
+                "server runner and credential mutation store are absent from Windows assembly");
+            const string legacy = """{"credential_id":"fixture","credential_key":"AA==","panel_quotas":{"fixture":{"quota_epoch":1}}}""";
+            var profile = System.Text.Json.JsonSerializer.Deserialize<NvpConfig>(legacy, NvpConfig.JsonOptions())!;
+            using var serialized = System.Text.Json.JsonDocument.Parse(System.Text.Json.JsonSerializer.Serialize(profile, NvpConfig.JsonOptions()));
+            Require(profile.CredentialId == "fixture" && profile.CredentialKey == "AA==" &&
+                    serialized.RootElement.GetProperty("panel_quotas").GetProperty("fixture").GetProperty("quota_epoch").GetInt32() == 1,
+                "existing client keys and unknown server-only JSON fields survive a round trip");
+        }
+        finally { Console.SetError(originalError); }
+    }
+
+    private sealed class FakeCore(bool stallStart = false) : IVpnCoreProcess
+    {
+        private readonly TaskCompletionSource _exited = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        private readonly TaskCompletionSource _ready = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        internal readonly TaskCompletionSource StartEntered = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        internal bool Started;
+        internal int Stops;
+        public Task StartAsync(TimeSpan timeout)
+        {
+            Started = true; StartEntered.TrySetResult();
+            return stallStart ? _ready.Task : Task.CompletedTask;
+        }
+        public Task StopAsync(TimeSpan timeout)
+        {
+            Stops++; _ready.TrySetCanceled(); Exit(); return Task.CompletedTask;
+        }
+        public Task WaitForExitAsync() => _exited.Task;
+        internal void Exit() => _exited.TrySetResult();
+    }
+#endif
 
     private static async Task Cancelled(Task task)
     {

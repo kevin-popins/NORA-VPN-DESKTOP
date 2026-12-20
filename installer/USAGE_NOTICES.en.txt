@@ -2,7 +2,7 @@ NORA VPN — license and use notices
 
 NORA VPN is an open-source VPN client distributed under the Apache License 2.0. The complete license is shown by Setup and installed with the application.
 
-NORA VPN is a client and does not include a VPN connection by itself. You need compatible connection data from your provider, access to your own server, or official NORA VPN access purchased through the Telegram bot linked by the application.
+NORA VPN is a client and does not include a VPN connection by itself. You need compatible connection data from your provider or official NORA VPN access purchased through the Telegram bot linked by the application.
 
 The application supports experimental components, including KRot, and beta functionality such as Discord Mode. The software is provided on an “AS IS” basis, without warranties or conditions, as described by the Apache License 2.0 and applicable law.
 

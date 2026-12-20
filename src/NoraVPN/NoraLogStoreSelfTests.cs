@@ -56,6 +56,9 @@ internal static class NoraLogStoreSelfTests
             now = now.AddDays(-8);
             output.WriteLine("PASS: seven-day retention with an injected clock");
 
+            VerifyRollingWindow(root, output);
+            VerifyCapacity(root, output);
+
             var safety = Open("safety");
             var secrets = new[] { "multi word secret", "credential-fixture", "identity-fixture", "private-fixture", "bearer-fixture", "source-fixture" };
             var unsafeLine = "password=\"multi word secret\" credential_id=credential-fixture credential_name=identity-fixture " +
@@ -150,6 +153,95 @@ internal static class NoraLogStoreSelfTests
             if (created && root.StartsWith(fixtureBase.TrimEnd(Path.DirectorySeparatorChar) + Path.DirectorySeparatorChar, StringComparison.OrdinalIgnoreCase) && Path.GetFileName(root).StartsWith("nora-log-store-", StringComparison.Ordinal))
                 try { Directory.Delete(root, recursive: true); } catch { }
         }
+    }
+
+    private static string ReadZip(string path, long limit)
+    {
+        Require(new FileInfo(path).Length <= limit, "final ZIP including headers fits the byte limit");
+        using var archive = System.IO.Compression.ZipFile.OpenRead(path);
+        var entry = archive.Entries.Single();
+        Require(entry.FullName == "nora-journal.txt", "ZIP contains only the journal");
+        using var reader = new StreamReader(entry.Open(), new UTF8Encoding(false, true));
+        return reader.ReadToEnd();
+    }
+
+    private static void VerifyRollingWindow(string root, TextWriter output)
+    {
+        var directory = Path.Combine(root, "rolling");
+        var start = new DateTimeOffset(2031, 4, 1, 12, 30, 0, TimeSpan.Zero).AddMilliseconds(123);
+        var now = start;
+        NoraLogStore Reopen() => NoraLogStore.TryOpen(directory, () => now) ?? throw new IOException("journal unavailable");
+        var journal = Reopen();
+        var events = new List<(DateTimeOffset At, string Name)>();
+        void Write(DateTimeOffset at, string name)
+        {
+            now = at;
+            Require(journal.Append(name), "append in rolling window");
+            events.Add((at, name));
+        }
+        void Check(string state)
+        {
+            var cutoff = now.AddHours(-168);
+            var expected = events.Where(item => item.At >= cutoff && item.At <= now).Select(item => item.Name).ToArray();
+            var zip = Path.Combine(root, "rolling.zip");
+            Require(journal.TryExportTo(zip), "rolling ZIP export");
+            var actual = ReadZip(zip, 25_000_000);
+            var disk = Directory.GetFiles(directory, "nora-journal-*.log").SelectMany(File.ReadLines).ToArray();
+            static string[] Names(IEnumerable<string> lines) => lines.Where(line => line.Contains("window-event-"))
+                .Select(line => line[(line.IndexOf("window-event-", StringComparison.Ordinal))..].Trim()).ToArray();
+            Require(Names(actual.Split('\n')).SequenceEqual(expected), state + " ZIP has the exact chronological window");
+            Require(Names(journal.ReadRecent(1000)).SequenceEqual(expected), state + " recent history matches export");
+            Require(Names(disk).Order().SequenceEqual(expected.Order()), state + " only expired disk records were pruned");
+        }
+        for (var day = 0; day <= 15; day++)
+        {
+            var time = start.AddDays(day);
+            Write(time.AddMilliseconds(-1), $"window-event-{day:D2}-before");
+            Write(time, $"window-event-{day:D2}-exact");
+            if (day is 7 or 15)
+            {
+                Check($"day {day + 1}");
+                journal = Reopen();
+                Check($"reopened day {day + 1}");
+                now = time.AddMilliseconds(1);
+                Check($"next millisecond day {day + 1}");
+            }
+            Write(time.AddMinutes(29), $"window-event-{day:D2}-later");
+        }
+        for (var i = 0; i < 265; i++)
+        {
+            journal = Reopen();
+            Write(now.AddMilliseconds(1), $"window-event-restart-{i:D3}");
+        }
+        Check("frequent restarts with spare capacity");
+        output.WriteLine("PASS: days 8 and 16, exact inclusive 168-hour cutoff, millisecond rollover and frequent restarts");
+    }
+
+    private static void VerifyCapacity(string root, TextWriter output)
+    {
+        const long limit = 25_000_000;
+        Require(NoraLogStore.MaximumBytes == limit, "decimal journal limit");
+        var directory = Path.Combine(root, "full-size");
+        var now = new DateTimeOffset(2031, 4, 16, 12, 30, 0, TimeSpan.Zero);
+        NoraLogStore Reopen() => NoraLogStore.TryOpen(directory, () => now) ?? throw new IOException("journal unavailable");
+        var journal = Reopen();
+        var payload = new string('x', 15_950);
+        // Use the real store and production budget across multiple rotations.
+        for (var i = 0; i < 1610; i++)
+        {
+            now = now.AddMilliseconds(1);
+            Require(journal.Append($"capacity-{i:D4} " + payload), "production-size journal continues to accept records");
+        }
+        long OnDisk() => Directory.GetFiles(directory, "*.log").Sum(path => new FileInfo(path).Length);
+        Require(OnDisk() is > 23_000_000 and <= limit, "decimal disk limit after overflow");
+        journal = Reopen();
+        Require(journal.Append("newest-after-restart") && OnDisk() <= limit, "new tail fits after full journal restart");
+        var zip = Path.Combine(root, "full-size.zip");
+        Require(journal.TryExportTo(zip), "full-size ZIP export");
+        var text = ReadZip(zip, limit);
+        Require(!text.Contains("capacity-0000 ") && text.Contains("capacity-1609 ") &&
+                text.TrimEnd().EndsWith("newest-after-restart", StringComparison.Ordinal), "ZIP retains newest records after overflow");
+        output.WriteLine($"PASS: production overflow/restart, disk={OnDisk()}, ZIP={new FileInfo(zip).Length}, fresh tail present");
     }
 
     private static void Require(bool condition, string message)

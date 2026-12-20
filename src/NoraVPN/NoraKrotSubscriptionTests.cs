@@ -79,6 +79,8 @@ internal static class NoraKrotSubscriptionTests
             var next = Fetch(Key("🇳🇱 AUTO Netherlands", version: 2), xray);
             NoraSubscriptionStore.Store(next, url);
             var renewed = NoraSubscriptionStore.LoadAll().Single().Servers[0];
+            Require(!NoraWpfWindow.IsSelectedConnection(first, renewed) && NoraWpfWindow.IsSelectedConnection(renewed, renewed),
+                "a rotated key at the same path can be explicitly selected while the old session is active");
             Require(handler.Calls == 2 && renewed.Id == first.Id && renewed.LocalPath == NoraAppState.TryLoadActiveProfilePath() &&
                 !NoraSubscriptionStore.IsAutomaticServer(renewed) && !NoraSubscriptionStore.IsUsableServer(first) &&
                 !NoraSubscriptionStore.SameRuntimeConnection(first, renewed) && NoraSubscriptionStore.IsUsableServer(renewed) &&
@@ -118,7 +120,7 @@ internal static class NoraKrotSubscriptionTests
                     !rule.TryGetProperty("outbound", out var outbound) || outbound.GetString() != "direct") &&
                 fullRouter.RootElement.GetProperty("dns").GetProperty("rules").EnumerateArray().All(rule =>
                     !rule.TryGetProperty("server", out var resolver) || resolver.GetString() != "regional"), "full config has no empty direct catch-all or regional DNS scope");
-            Require(NoraSubscriptionRoutingTests.Run(output) == 0, "routing/DNS configuration scenarios");
+            Require(NoraSubscriptionRoutingTests.Run(output, validateCoreSyntax) == 0, "routing/DNS configuration scenarios");
 
             foreach (var malformed in new[] { "nora1.invalid", Key("Bad", ip: "0.0.0.0/0"), Key("Bad", host: "invalid host") })
                 Require(Blocked(() => Fetch(xray, malformed)), "invalid mixed generation");

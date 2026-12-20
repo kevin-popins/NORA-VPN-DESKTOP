@@ -663,66 +663,115 @@ internal sealed class NoraSelectiveTunProcess(Func<CancellationToken, Task<strin
 
 internal sealed class NoraDiscordKrotCoreProcess : IVpnCoreProcess, INoraDiscordModeCore
 {
-    private readonly NvpConfig _config;
-    private readonly NvpCoreProcess _krot;
-    private readonly NoraSelectiveTunProcess _router;
+    private readonly IVpnCoreProcess _krot;
+    private readonly IVpnCoreProcess _router;
+    private readonly Func<TimeSpan, CancellationToken, Task> _probe;
     private readonly Action<string> _log;
     private readonly TaskCompletionSource _exited = new(TaskCreationOptions.RunContinuationsAsynchronously);
+    private readonly CancellationTokenSource _stopping = new();
+    private readonly SemaphoreSlim _lifecycle = new(1, 1);
     private bool _verified;
+    private bool _stopped;
 
     public NoraDiscordKrotCoreProcess(string profilePath, Action<string> log)
     {
-        _config = NvpConfig.Load(profilePath);
+        var config = NvpConfig.Load(profilePath);
         _log = log;
         _krot = new NvpCoreProcess(profilePath, log, selectiveMode: true);
         _router = new NoraSelectiveTunProcess(
-            cancellationToken => NoraDiscordRouting.BuildForInterfaceAsync(_config.Tunnel.InterfaceName, cancellationToken),
-            log);
+            cancellationToken => NoraDiscordRouting.BuildForInterfaceAsync(config.Tunnel.InterfaceName, cancellationToken),
+            log, cancellationToken: _stopping.Token);
+        _probe = async (timeout, ct) =>
+        {
+            var result = await NoraDiscordInterfaceProbe.ProbeAsync(config.Tunnel.InterfaceName, timeout, ct);
+            if (!result.Success)
+                throw new NoraAppException("NORA-DIS-9103", "KRot selective route is unavailable: " + result.Detail);
+            _log($"[discord] KRot selective route ready on {result.InterfaceName}; probe_ms={result.Milliseconds}");
+        };
+    }
+
+    internal NoraDiscordKrotCoreProcess(IVpnCoreProcess krot, IVpnCoreProcess router,
+        Func<TimeSpan, CancellationToken, Task> probe, Action<string>? log = null)
+    {
+        _krot = krot;
+        _router = router;
+        _probe = probe;
+        _log = log ?? (_ => { });
     }
 
     public async Task StartAsync(TimeSpan timeout)
     {
+        var ct = _stopping.Token;
+        await _lifecycle.WaitAsync(ct);
+        Task? starting = null;
         try
         {
+            ct.ThrowIfCancellationRequested();
             _log("[discord] starting KRot as a selective VPN egress");
-            await _krot.StartAsync(timeout);
-            await VerifyDiscordPathAsync(TimeSpan.FromSeconds(10), CancellationToken.None);
+            starting = _krot.StartAsync(timeout);
+            await starting.WaitAsync(ct);
+            await VerifyDiscordPathAsync(TimeSpan.FromSeconds(10), ct);
+            ct.ThrowIfCancellationRequested();
             _log("[discord] starting process-based Discord routing");
-            await _router.StartAsync(timeout);
+            starting = _router.StartAsync(timeout);
+            await starting.WaitAsync(ct);
+            ct.ThrowIfCancellationRequested();
             _ = MonitorExitAsync();
         }
         catch
         {
-            try { await _router.StopAsync(TimeSpan.FromSeconds(2)); } catch { }
-            try { await _krot.StopAsync(TimeSpan.FromSeconds(4)); } catch { }
+            _stopping.Cancel();
+            try { await StopChildrenAsync(TimeSpan.FromSeconds(4)); } catch { }
+            // Stopping the owned child settles its readiness task. Do not let
+            // a cancelled start outlive Disconnect and launch the next child.
+            if (starting is not null)
+                try { await starting; } catch { }
             throw;
         }
+        finally { _lifecycle.Release(); }
     }
 
     public async Task VerifyDiscordPathAsync(TimeSpan timeout, CancellationToken cancellationToken)
     {
-        if (_verified)
-            return;
-        var result = await NoraDiscordInterfaceProbe.ProbeAsync(_config.Tunnel.InterfaceName, timeout, cancellationToken);
-        if (!result.Success)
-            throw new NoraAppException("NORA-DIS-9103", "KRot selective route is unavailable: " + result.Detail);
+        using var linked = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken, _stopping.Token);
+        linked.Token.ThrowIfCancellationRequested();
+        if (_verified) return;
+        await _probe(timeout, linked.Token);
+        linked.Token.ThrowIfCancellationRequested();
         _verified = true;
-        _log($"[discord] KRot selective route ready on {result.InterfaceName}; probe_ms={result.Milliseconds}");
     }
 
     public async Task StopAsync(TimeSpan timeout)
     {
-        await _router.StopAsync(timeout);
-        await _krot.StopAsync(timeout);
-        _exited.TrySetResult();
+        _stopping.Cancel();
+        await _lifecycle.WaitAsync();
+        try { await StopChildrenAsync(timeout); }
+        finally { _lifecycle.Release(); }
     }
 
     public Task WaitForExitAsync() => _exited.Task;
+
+    internal bool HoldingRoutes => !_stopping.IsCancellationRequested &&
+        _krot.WaitForExitAsync().IsCompleted && !_router.WaitForExitAsync().IsCompleted;
+
+    private async Task StopChildrenAsync(TimeSpan timeout)
+    {
+        if (_stopped) return;
+        try { await _router.StopAsync(timeout); }
+        finally
+        {
+            await _krot.StopAsync(timeout);
+            _stopped = true;
+            _exited.TrySetResult();
+        }
+    }
 
     private async Task MonitorExitAsync()
     {
         await Task.WhenAny(_router.WaitForExitAsync(), _krot.WaitForExitAsync());
         _exited.TrySetResult();
+        if (HoldingRoutes) await _router.WaitForExitAsync();
+        await StopAsync(TimeSpan.FromSeconds(5));
     }
 }
 

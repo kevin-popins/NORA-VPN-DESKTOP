@@ -32,7 +32,6 @@ using File = System.IO.File;
 using FlowDirection = System.Windows.FlowDirection;
 using FontFamily = System.Windows.Media.FontFamily;
 using HorizontalAlignment = System.Windows.HorizontalAlignment;
-using ListBox = System.Windows.Controls.ListBox;
 using Orientation = System.Windows.Controls.Orientation;
 using Panel = System.Windows.Controls.Panel;
 using Path = System.IO.Path;
@@ -178,7 +177,7 @@ internal static class NoraWpfShell
         var parts = state.Split('+', ':');
         foreach (var part in parts.Select(x => x.Trim().ToLowerInvariant()))
         {
-            if (part is "home" or "servers" or "add" or "users" or "logs" or "settings" or "voice")
+            if (part is "home" or "servers" or "add" or "traffic" or "logs" or "settings" or "voice")
                 page = part;
             else if (part.Length > 0)
                 state = part;
@@ -195,10 +194,6 @@ internal static class NoraWpfShell
         var app = new WpfApplication { ShutdownMode = ShutdownMode.OnExplicitShutdown };
         Window window = state switch
         {
-            "dialog-install" => new NoraInstallWindow(),
-            "dialog-key" => new NoraKeyWindow("Connection key created",
-                "krot://eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJzdWIiOiIxMjM0NTY3ODkwIiwibmFtZSI6IkRlbW8gS2V5IiwiaWF0IjoxNTE2MjM5MDIyfQ.demo-key-material-abcdef1234567890-abcdef1234567890"),
-            "dialog-progress" => new NoraProgressWindow("Creating user", "Creating `marina` and restarting KRot on demo-vps.example..."),
             "dialog-discord-error" => CreateDiscordErrorPreview(),
             "dialog-tray-notice" => new NoraTrayNoticeWindow(),
             "dialog-tray-notice-checked" => new NoraTrayNoticeWindow(previewChecked: true),
@@ -611,7 +606,7 @@ internal static class NoraWindowScalePolicy
 
 internal sealed partial class NoraWpfWindow : Window
 {
-    private enum PageKind { Home, Servers, Add, Users, Logs, Settings, VoiceMode }
+    private enum PageKind { Home, Servers, Add, Traffic, Logs, Settings, VoiceMode }
     private enum TunnelState { Ready, Connecting, Connected, Disconnecting, Failed }
     private static readonly Color DiscordModeAccent = Color.FromRgb(0x58, 0x65, 0xF2);
     private enum ToastKind { Info, Success, Error }
@@ -638,7 +633,6 @@ internal sealed partial class NoraWpfWindow : Window
     private NoraMotionBinding? _presentationClockBinding;
     private readonly DispatcherTimer _clock = new() { Interval = TimeSpan.FromSeconds(1) };
     private readonly DispatcherTimer _trafficSampleTimer = new() { Interval = TimeSpan.FromMilliseconds(250) };
-    private readonly DispatcherTimer _managedRefreshTimer = new() { Interval = TimeSpan.FromSeconds(20) };
     private readonly NoraSubscriptionRefreshCoordinator _subscriptionRefreshCoordinator;
     private readonly NoraSubscriptionRefreshScheduler _subscriptionRefreshScheduler;
     private readonly Stopwatch _connectedFor = new();
@@ -646,8 +640,6 @@ internal sealed partial class NoraWpfWindow : Window
     private NoraLogStore? _runLog;
     private readonly Dictionary<string, PingStatus> _ping = new(StringComparer.OrdinalIgnoreCase);
     private readonly List<NoraTrafficGraph> _graphs = [];
-    private readonly Dictionary<string, TextBlock> _userStatusText = new(StringComparer.OrdinalIgnoreCase);
-    private readonly Dictionary<string, TextBlock> _userTrafficText = new(StringComparer.OrdinalIgnoreCase);
     private static readonly object ImageCacheSync = new();
     private static readonly Dictionary<string, IReadOnlyList<ImageSource>> LocationImageCache = new(StringComparer.OrdinalIgnoreCase);
     private static readonly Dictionary<string, ImageSource> NamedImageCache = new(StringComparer.OrdinalIgnoreCase);
@@ -672,6 +664,7 @@ internal sealed partial class NoraWpfWindow : Window
     private bool _discordModeTransitionInProgress;
     private string _diagnosticStatus = "";
     private string _latestDiagnosticReport = "";
+    private DateTimeOffset _latestDiagnosticAt;
     private NoraCoreLogLimiter _coreLogLimiter = new();
     private string _activeProfilePath = "";
     private NvpConfig? _activeConfig;
@@ -700,13 +693,7 @@ internal sealed partial class NoraWpfWindow : Window
     private bool _isPinging;
     private bool _isArrangingSubscriptions;
     private bool _showActiveEndpoint;
-    private string _selectedManagedServerPath = "";
-    private string _expandedManagedServerPath = "";
-    private bool _showAddUser;
-    private string _generatedUserKey = "";
     private string _expandedSubscriptionId = "";
-    private readonly HashSet<string> _refreshingManagedServers = new(StringComparer.OrdinalIgnoreCase);
-    private readonly Dictionary<string, DateTimeOffset> _lastManagedRefresh = new(StringComparer.OrdinalIgnoreCase);
     private readonly SemaphoreSlim _deepLinkImportGate = new(1, 1);
     private int _toastSequence;
     private string _lastToastText = "";
@@ -722,13 +709,17 @@ internal sealed partial class NoraWpfWindow : Window
     public NoraWpfWindow(bool enableTray = true)
     {
         _trayEnabled = enableTray;
+        var isolatedPreview = !enableTray || IsSnapshotRender();
+        _sessions = NoraTrafficHistory.Open(isolatedPreview
+            ? Environment.GetEnvironmentVariable("NORA_DATA_ROOT") ?? ""
+            : NoraAppState.DataRoot);
         _subscriptionRefreshCoordinator = new NoraSubscriptionRefreshCoordinator(RefreshSubscriptionOffUiAsync);
         _subscriptionRefreshScheduler = new NoraSubscriptionRefreshScheduler(
             NoraSubscriptionStore.LoadAll,
             _subscriptionRefreshCoordinator,
             HandleAutomaticSubscriptionRefresh,
             passCompleted: HandleAutomaticSubscriptionRefreshPass);
-        _runLog = NoraLogStore.TryOpen(Path.Combine(NoraAppState.DataRoot, "logs"));
+        _runLog = isolatedPreview ? null : NoraLogStore.TryOpen(Path.Combine(NoraAppState.DataRoot, "logs"));
         if (_runLog is not null)
             foreach (var line in _runLog.ReadRecent(1200)) _logs.AppendLine(line);
         TrimInMemoryLog();
@@ -751,14 +742,17 @@ internal sealed partial class NoraWpfWindow : Window
             if (PresentationSource.FromVisual(this) is System.Windows.Interop.HwndSource source)
                 source.AddHook(WindowMessageHook);
             var hwnd = new System.Windows.Interop.WindowInteropHelper(this).Handle;
-            NoraSingleInstance.AllowActivationMessage(hwnd);
-            NoraSingleInstance.PublishWindow(hwnd);
+            if (_trayEnabled)
+            {
+                NoraSingleInstance.AllowActivationMessage(hwnd);
+                NoraSingleInstance.PublishWindow(hwnd);
+            }
             ApplyWindowScale();
         };
         Loaded += async (_, _) =>
         {
             ApplyWindowScale();
-            await ProcessPendingDeepLinksAsync();
+            if (_trayEnabled) await ProcessPendingDeepLinksAsync();
         };
         LocationChanged += (_, _) => QueueScaleRefresh();
 
@@ -815,17 +809,12 @@ internal sealed partial class NoraWpfWindow : Window
                     _ping[s.LocalPath] = ms <= 0 ? new PingStatus(false, "timeout") : new PingStatus(true, $"{ms} ms");
                 }
             }
-            if (snapshotPage == "users" && DiscoverManagedServers().FirstOrDefault() is { } firstManaged)
-            {
-                _selectedManagedServerPath = firstManaged.ProfilePath;
-                _expandedManagedServerPath = firstManaged.ProfilePath;
-            }
         }
         RenderPage(snapshotPage switch
         {
             "servers" => PageKind.Servers,
             "add" => PageKind.Add,
-            "users" => PageKind.Users,
+            "traffic" => PageKind.Traffic,
             "logs" => PageKind.Logs,
             "settings" => PageKind.Settings,
             "voice" => PageKind.VoiceMode,
@@ -891,34 +880,28 @@ internal sealed partial class NoraWpfWindow : Window
                 !string.Equals(Environment.GetEnvironmentVariable("NORA_GUI_VISUAL_READY"), "1", StringComparison.Ordinal))
                 _ = CheckForApplicationUpdateAsync();
         };
-        _presentationClockBinding = NoraMotionLifecycle.BindTimer(this, _clock, () => _page == PageKind.Home);
-        _ = NoraNetworkInterfaceCache.WarmAsync();
+        _presentationClockBinding = NoraMotionLifecycle.BindTimer(this, _clock, () => _page is PageKind.Home or PageKind.Traffic);
+        if (!IsSnapshotRender()) _ = NoraNetworkInterfaceCache.WarmAsync();
         _trafficSampleTimer.Tick += (_, _) =>
         {
             if (_state == TunnelState.Connected)
+            {
+                _sessions.Checkpoint(_connectedFor.Elapsed, (long)_trafficUpBytes, (long)_trafficDownBytes);
                 _ = SampleBackendInterfaceTrafficAsync();
+            }
         };
-        _trafficSampleTimer.Start();
-        _managedRefreshTimer.Tick += (_, _) =>
-        {
-            if (_page != PageKind.Users || string.IsNullOrWhiteSpace(_expandedManagedServerPath))
-                return;
-            var server = DiscoverManagedServers().FirstOrDefault(x => string.Equals(x.ProfilePath, _expandedManagedServerPath, StringComparison.OrdinalIgnoreCase));
-            if (server is not null)
-                MaybeRefreshManagedStats(server, force: true);
-        };
-        _managedRefreshTimer.Start();
+        if (!IsSnapshotRender()) _trafficSampleTimer.Start();
         if (_trayEnabled)
             InitializeTray();
         Closing += OnWindowClosing;
         Closed += (_, _) =>
         {
+            FinishTrafficSession();
             _updateCheckLifetime.Cancel();
             _diagnosticCancellation?.Cancel();
             _subscriptionRefreshScheduler.Dispose();
             _clock.Stop();
             _trafficSampleTimer.Stop();
-            _managedRefreshTimer.Stop();
             ResetInterfaceTrafficSampler();
             DisposeTray();
             DisposeTaskbarIcon();
@@ -1579,8 +1562,7 @@ internal sealed partial class NoraWpfWindow : Window
         _presentationClockBinding?.Refresh();
         _navAnimate = changed;
         _graphs.Clear();
-        _userStatusText.Clear();
-        _userTrafficText.Clear();
+        _trafficCaption = null;
         _connectButton = null;
         _heroGrid = null;
         _discordModeStatusText = null;
@@ -1594,7 +1576,7 @@ internal sealed partial class NoraWpfWindow : Window
             PageKind.Home => HomePage(),
             PageKind.Servers => ServersPage(),
             PageKind.Add => AddPage(),
-            PageKind.Users => UsersPage(),
+            PageKind.Traffic => TrafficPage(),
             PageKind.Logs => LogsPage(),
             PageKind.Settings => SettingsPage(),
             _ => VoiceModePage()
@@ -1632,7 +1614,7 @@ internal sealed partial class NoraWpfWindow : Window
         PageKind.Home => 0,
         PageKind.Servers => 1,
         PageKind.Add => 2,
-        PageKind.Users => 3,
+        PageKind.Traffic => 3,
         PageKind.Logs => 4,
         _ => 0
     };
@@ -1676,7 +1658,7 @@ internal sealed partial class NoraWpfWindow : Window
         buttons.Children.Add(NavButton("Home", PageKind.Home, NoraIconKind.Home));
         buttons.Children.Add(NavButton("Servers", PageKind.Servers, NoraIconKind.ServerRack));
         buttons.Children.Add(NavButton("+", PageKind.Add, NoraIconKind.Plus));
-        buttons.Children.Add(NavButton("Users", PageKind.Users, NoraIconKind.Users));
+        buttons.Children.Add(NavButton("Traffic", PageKind.Traffic, NoraIconKind.Traffic));
         buttons.Children.Add(NavButton("Logs", PageKind.Logs, NoraIconKind.Terminal));
         grid.Children.Add(buttons);
 
@@ -1750,8 +1732,8 @@ internal sealed partial class NoraWpfWindow : Window
         stack.Children.Add(new NoraIcon
         {
             Kind = icon,
-            Width = icon == NoraIconKind.Users ? 26 : 23,
-            Height = icon == NoraIconKind.Users ? 26 : 23,
+            Width = 23,
+            Height = 23,
             Stroke = selected ? NoraWpfTheme.OrangeBrush : NoraWpfTheme.MutedBrush,
             HorizontalAlignment = HorizontalAlignment.Center
         });
@@ -1889,7 +1871,7 @@ internal sealed partial class NoraWpfWindow : Window
                 return;
 
             _heroGrid?.Excite();
-            if (_state == TunnelState.Connected || _core is NoraKrotSubscriptionCore)
+            if (_state == TunnelState.Connected || HasManagedKrotCore)
                 await DisconnectAsync();
             else
                 await ConnectAsync();
@@ -2108,7 +2090,7 @@ internal sealed partial class NoraWpfWindow : Window
                 Height = 304,
                 HorizontalAlignment = HorizontalAlignment.Center,
                 VerticalAlignment = VerticalAlignment.Top,
-                Margin = new Thickness(0, 10, 0, 0),
+                Margin = new Thickness(0, 64, 0, 0),
                 RenderTransformOrigin = new Point(0.5, 0.52),
                 RenderTransform = planetGroup,
                 ClipToBounds = false,
@@ -2264,34 +2246,9 @@ internal sealed partial class NoraWpfWindow : Window
         actionsShell.Children.Add(actions);
         root.Children.Add(actionsShell);
 
-        var add = WelcomeButton(
-            "Add subscription or config",
-            NoraIconKind.Plus,
-            primary: true,
-            async () =>
-            {
-                RenderPage(PageKind.Add);
-                await Task.CompletedTask;
-            });
+        var add = WelcomeImportButton();
+        add.Click += (_, _) => RenderPage(PageKind.Add);
         actions.Children.Add(add);
-
-        var install = WelcomeButton(
-            "Install KRot",
-            NoraIconKind.Deploy,
-            primary: false,
-            async () => await ShowInstallDialogAsync());
-        install.Margin = new Thickness(0, 14, 0, 0);
-        actions.Children.Add(install);
-        actions.Children.Add(new TextBlock
-        {
-            Text = "KRot is our proprietary VPN protocol,\ndesigned to resist DPI and support\nuser management.",
-            FontSize = 14,
-            LineHeight = 20,
-            TextAlignment = TextAlignment.Center,
-            Foreground = NoraWpfTheme.Brush(Color.FromRgb(159, 170, 192)),
-            Margin = new Thickness(24, 10, 24, 15),
-            TextWrapping = TextWrapping.Wrap
-        });
 
         var empty = new NoraFxButton(Color.FromArgb(26, 255, 255, 255), Color.FromArgb(42, 255, 255, 255), 22, accent: false, stroke: NoraWpfTheme.Brush(Color.FromArgb(82, 146, 157, 176)))
         {
@@ -2313,55 +2270,20 @@ internal sealed partial class NoraWpfWindow : Window
         return root;
     }
 
-    private WpfButton WelcomeButton(string text, NoraIconKind icon, bool primary, Func<Task> action)
+    private static WpfButton WelcomeImportButton()
     {
         var content = new StackPanel { Orientation = Orientation.Horizontal, HorizontalAlignment = HorizontalAlignment.Center };
-        if (primary)
-        {
-            content.Children.Add(new NoraIcon { Kind = icon, Width = 25, Height = 25, Stroke = NoraWpfTheme.BgBrush, Weight = 2.2, Margin = new Thickness(0, 1, 14, 0), VerticalAlignment = VerticalAlignment.Center });
-        }
-        else
-        {
-            content.Children.Add(new Border
-            {
-                Width = 34,
-                Height = 34,
-                CornerRadius = new CornerRadius(17),
-                BorderBrush = NoraWpfTheme.OrangeBrush,
-                BorderThickness = new Thickness(2),
-                Margin = new Thickness(0, 0, 16, 0),
-                Child = new TextBlock
-                {
-                    Text = "K",
-                    FontSize = 20,
-                    FontWeight = FontWeights.Bold,
-                    Foreground = NoraWpfTheme.OrangeBrush,
-                    HorizontalAlignment = HorizontalAlignment.Center,
-                    VerticalAlignment = VerticalAlignment.Center
-                }
-            });
-        }
+        content.Children.Add(new NoraIcon { Kind = NoraIconKind.Plus, Width = 25, Height = 25, Stroke = NoraWpfTheme.BgBrush, Weight = 2.2, Margin = new Thickness(0, 1, 14, 0), VerticalAlignment = VerticalAlignment.Center });
         content.Children.Add(new TextBlock
         {
-            Text = text,
-            FontSize = primary ? 22 : 20,
-            FontWeight = FontWeights.Bold,
-            Foreground = primary ? NoraWpfTheme.BgBrush : NoraWpfTheme.TextBrush,
-            VerticalAlignment = VerticalAlignment.Center
+            Text = "Add subscription or config", FontSize = 22, FontWeight = FontWeights.Bold,
+            Foreground = NoraWpfTheme.BgBrush, VerticalAlignment = VerticalAlignment.Center
         });
-
-        var button = new NoraFxButton(
-            primary ? NoraWpfTheme.Orange : Color.FromArgb(16, 255, 156, 38),
-            primary ? NoraWpfTheme.Orange2 : Color.FromArgb(34, 255, 156, 38),
-            22,
-            accent: primary,
-            stroke: primary ? NoraWpfTheme.Brush(Color.FromArgb(130, 255, 206, 108)) : NoraWpfTheme.OrangeBrush)
+        return new NoraFxButton(NoraWpfTheme.Orange, NoraWpfTheme.Orange2, 22, accent: true,
+            stroke: NoraWpfTheme.Brush(Color.FromArgb(130, 255, 206, 108)))
         {
-            Height = primary ? 68 : 64,
-            Content = content
+            Height = 68, Content = content, Margin = new Thickness(0, 0, 0, 14)
         };
-        button.Click += async (_, _) => await action();
-        return button;
     }
 
     internal static void AttachWelcomeParallaxController(FrameworkElement scene, TranslateTransform? spaceShift, TranslateTransform planetShift)
@@ -3936,7 +3858,7 @@ internal sealed partial class NoraWpfWindow : Window
         if (profiles.Count > 0)
             list.Children.Add(DirectProfilesCard(profiles));
         if (profiles.Count == 0 && subscriptions.Count == 0)
-            list.Children.Add(EmptyState("No servers yet. Import a key, subscription URL, or install KRot on a VPS."));
+            list.Children.Add(EmptyState("No servers yet. Add a subscription, key or config file."));
         root.Children.Add(list);
 
         var use = NoraButton(_isArrangingSubscriptions ? "Done arranging" : "Use selected", accent: true);
@@ -4288,7 +4210,7 @@ internal sealed partial class NoraWpfWindow : Window
                     isTechnical ? "" : NoraProtectedDisplay.EndpointText(server),
                     isTechnical ? "" : ShortProtocol(server.Protocol, server.Flow),
                     isTechnical ? "" : server.Country,
-                    !isTechnical && _activeSubscriptionServer is not null && string.Equals(_activeSubscriptionServer.LocalPath, server.LocalPath, StringComparison.OrdinalIgnoreCase),
+                    !isTechnical && IsSelectedConnection(_activeSubscriptionServer, server),
                     !isTechnical && _ping.TryGetValue(server.LocalPath, out var p) ? p : PingStatus.Unknown,
                     index++,
                     async () => await ActivateSubscriptionServerAsync(server),
@@ -4484,7 +4406,7 @@ internal sealed partial class NoraWpfWindow : Window
             replacement = current.FirstOrDefault();
         if (replacement is not null)
         {
-            if (_activeSubscriptionServer.Krot is not null && _core is not null &&
+            if (_core is not null &&
                 !NoraSubscriptionStore.SameRuntimeConnection(replacement, _activeSubscriptionServer))
             {
                 _pendingSubscriptionSelection = replacement;
@@ -4522,7 +4444,7 @@ internal sealed partial class NoraWpfWindow : Window
         {
             var deletingActive = _activeSubscriptionServer is not null &&
                                  string.Equals(_activeSubscriptionServer.SubscriptionId, sub.Id, StringComparison.OrdinalIgnoreCase);
-            if (deletingActive && (_state == TunnelState.Connected || _core is NoraKrotSubscriptionCore) && !await DisconnectAsync(NoraOperation.Disconnect))
+            if (deletingActive && (_state == TunnelState.Connected || HasManagedKrotCore) && !await DisconnectAsync(NoraOperation.Disconnect))
                 return;
 
             await _subscriptionRefreshCoordinator.RunExclusiveSyncAsync(() => NoraSubscriptionStore.DeleteSubscription(sub));
@@ -4559,7 +4481,7 @@ internal sealed partial class NoraWpfWindow : Window
         {
             var deletingActive = _activeSubscriptionServer is not null &&
                                  string.Equals(_activeSubscriptionServer.LocalPath, server.LocalPath, StringComparison.OrdinalIgnoreCase);
-            if (deletingActive && (_state == TunnelState.Connected || _core is NoraKrotSubscriptionCore) && !await DisconnectAsync(NoraOperation.Disconnect))
+            if (deletingActive && (_state == TunnelState.Connected || HasManagedKrotCore) && !await DisconnectAsync(NoraOperation.Disconnect))
                 return;
 
             await _subscriptionRefreshCoordinator.RunExclusiveSyncAsync(() => NoraSubscriptionStore.DeleteServer(server));
@@ -4584,7 +4506,7 @@ internal sealed partial class NoraWpfWindow : Window
         }
 
         var confirm = WpfMessageBox.Show(
-            $"Delete server `{profile.Name}`?\n\nThis removes the local profile from NORA VPN. Remote VPS services are not uninstalled.",
+            $"Delete server `{profile.Name}`?\n\nThis removes the saved connection from NORA VPN.",
             "NORA VPN",
             MessageBoxButton.YesNo,
             MessageBoxImage.Warning);
@@ -4611,6 +4533,10 @@ internal sealed partial class NoraWpfWindow : Window
         }
     }
 
+    internal static bool IsSelectedConnection(NoraSubscriptionServer? active, NoraSubscriptionServer candidate)
+        => active is not null && string.Equals(active.LocalPath, candidate.LocalPath, StringComparison.OrdinalIgnoreCase) &&
+           NoraSubscriptionStore.SameRuntimeConnection(active, candidate);
+
     private async Task ActivateSubscriptionServerAsync(NoraSubscriptionServer server)
     {
         if (!NoraSubscriptionStore.IsUsableServer(server))
@@ -4623,16 +4549,14 @@ internal sealed partial class NoraWpfWindow : Window
             return;
         }
 
-        var alreadySelected = _activeSubscriptionServer is not null &&
-                              string.Equals(_activeSubscriptionServer.LocalPath, server.LocalPath, StringComparison.OrdinalIgnoreCase);
-        if (alreadySelected)
+        if (IsSelectedConnection(_activeSubscriptionServer, server))
         {
             RenderPage(PageKind.Home);
             return;
         }
 
         var shouldReconnect = _state == TunnelState.Connected;
-        if (!shouldReconnect && _core is NoraKrotSubscriptionCore && !await DisconnectAsync(NoraOperation.SwitchServer))
+        if (!shouldReconnect && HasManagedKrotCore && !await DisconnectAsync(NoraOperation.SwitchServer))
             return;
         if (shouldReconnect)
         {
@@ -4667,7 +4591,7 @@ internal sealed partial class NoraWpfWindow : Window
         }
 
         var shouldReconnect = _state == TunnelState.Connected;
-        if (!shouldReconnect && _core is NoraKrotSubscriptionCore && !await DisconnectAsync(NoraOperation.SwitchServer))
+        if (!shouldReconnect && HasManagedKrotCore && !await DisconnectAsync(NoraOperation.SwitchServer))
             return;
         if (shouldReconnect)
         {
@@ -5181,7 +5105,7 @@ internal sealed partial class NoraWpfWindow : Window
     private UIElement AddPage()
     {
         var root = new StackPanel();
-        root.Children.Add(PageTitle("Add", "Import a key or deploy your own node."));
+        root.Children.Add(PageTitle("Add", "Add a subscription or connection key."));
 
         // Supported formats, shown as passive chips.
         var formats = new WrapPanel { Margin = new Thickness(0, 16, 0, 0) };
@@ -5228,11 +5152,12 @@ internal sealed partial class NoraWpfWindow : Window
         };
         var placeholder = new TextBlock
         {
-            Text = "krot://...   vless://...   vmess://...   trojan://...   https://provider/sub   happ://crypt5/...",
+            Text = "Paste a subscription URL, connection key or configuration here.",
             FontSize = 12,
             FontFamily = NoraWpfTheme.MonoFont,
             Foreground = NoraWpfTheme.DimBrush,
             Margin = new Thickness(17, 14, 17, 0),
+            TextWrapping = TextWrapping.Wrap,
             IsHitTestVisible = false,
             Visibility = Visibility.Visible
         };
@@ -5266,7 +5191,7 @@ internal sealed partial class NoraWpfWindow : Window
         root.Children.Add(fileImport);
         root.Children.Add(new TextBlock
         {
-            Text = "Pick a .conf (AmneziaWG) or .json (Xray/VLESS) file. Any routing rules in the file are applied automatically.",
+            Text = "Choose an AmneziaWG .conf file or an Xray .json file.",
             FontSize = 11,
             Foreground = NoraWpfTheme.DimBrush,
             TextWrapping = TextWrapping.Wrap,
@@ -5274,606 +5199,8 @@ internal sealed partial class NoraWpfWindow : Window
             Margin = new Thickness(20, 8, 20, 0)
         });
 
-        var divider = new Grid { Margin = new Thickness(6, 18, 6, 18) };
-        divider.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
-        divider.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
-        divider.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
-        var leftRule = new Border { Height = 1, Background = NoraWpfTheme.Brush(Color.FromArgb(130, 43, 52, 65)), VerticalAlignment = VerticalAlignment.Center };
-        var rightRule = new Border { Height = 1, Background = NoraWpfTheme.Brush(Color.FromArgb(130, 43, 52, 65)), VerticalAlignment = VerticalAlignment.Center };
-        var orText = new TextBlock { Text = "OR", FontSize = 11, FontWeight = FontWeights.Bold, Foreground = NoraWpfTheme.DimBrush, Margin = new Thickness(12, 0, 12, 0) };
-        Grid.SetColumn(orText, 1);
-        Grid.SetColumn(rightRule, 2);
-        divider.Children.Add(leftRule);
-        divider.Children.Add(orText);
-        divider.Children.Add(rightRule);
-        root.Children.Add(divider);
-
-        var installContent = new StackPanel { Orientation = Orientation.Horizontal, HorizontalAlignment = HorizontalAlignment.Center };
-        installContent.Children.Add(new NoraIcon { Kind = NoraIconKind.Deploy, Width = 17, Height = 17, Stroke = NoraWpfTheme.OrangeBrush, Margin = new Thickness(0, 1, 8, 0), VerticalAlignment = VerticalAlignment.Center });
-        installContent.Children.Add(new TextBlock { Text = "Install KRot on your VPS", FontSize = 14.5, FontWeight = FontWeights.Bold, Foreground = NoraWpfTheme.TextBrush, VerticalAlignment = VerticalAlignment.Center });
-        var install = new NoraFxButton(NoraWpfTheme.Card2, Color.FromRgb(31, 38, 49), 16, accent: false)
-        {
-            Content = installContent,
-            Height = 52
-        };
-        install.Click += async (_, _) => await ShowInstallDialogAsync();
-        root.Children.Add(install);
-        root.Children.Add(new TextBlock
-        {
-            Text = "Takes ~2 minutes on a fresh Ubuntu/Debian VPS. You only need the IP and the SSH password.",
-            FontSize = 11.5,
-            Foreground = NoraWpfTheme.DimBrush,
-            TextWrapping = TextWrapping.Wrap,
-            TextAlignment = TextAlignment.Center,
-            Margin = new Thickness(20, 10, 20, 0)
-        });
         return root;
     }
-
-    private UIElement UsersPage()
-    {
-        var root = new StackPanel();
-        root.Children.Add(PageTitle("Users", "Access keys on your self-hosted servers."));
-
-        var servers = DiscoverManagedServers().ToList();
-        if (servers.Count == 0)
-        {
-            root.Children.Add(EmptyState("No self-hosted KRot servers yet. Install KRot from the + page first.\n\nImported keys and subscriptions are managed by their providers and are not listed here."));
-            return ScrollPage(root);
-        }
-
-        if (string.IsNullOrWhiteSpace(_selectedManagedServerPath) || servers.All(x => !string.Equals(x.ProfilePath, _selectedManagedServerPath, StringComparison.OrdinalIgnoreCase)))
-            _selectedManagedServerPath = servers[0].ProfilePath;
-
-        var list = new StackPanel { Margin = new Thickness(0, 16, 0, 0) };
-        list.Children.Add(GroupLabel("SELF-HOSTED SERVERS", servers.Count == 1 ? "1 server" : $"{servers.Count} servers"));
-        foreach (var server in servers)
-            list.Children.Add(ManagedServerCard(server));
-        root.Children.Add(list);
-
-        return ScrollPage(root);
-    }
-
-    private UIElement ManagedServerCard(ManagedServerInfo server)
-    {
-        var expanded = string.Equals(server.ProfilePath, _expandedManagedServerPath, StringComparison.OrdinalIgnoreCase);
-        var card = Card(20, expanded);
-        card.Margin = new Thickness(0, 0, 0, 14);
-        card.Padding = new Thickness(14);
-        card.Cursor = Cursors.Hand;
-
-        var panel = new StackPanel();
-        card.Child = panel;
-
-        var users = LoadServerUsers(server.ServerProfilePath)
-            .OrderByDescending(x => IsRecentlyOnline(x.LastOnlineAt))
-            .ThenByDescending(x => x.UplinkBytes + x.DownlinkBytes)
-            .ToList();
-        var onlineCount = users.Count(x => IsRecentlyOnline(x.LastOnlineAt));
-
-        var header = new Grid();
-        header.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
-        header.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
-        header.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
-        header.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
-
-        var flagHolder = new Border
-        {
-            Width = 40,
-            Height = 40,
-            CornerRadius = new CornerRadius(13),
-            Background = NoraWpfTheme.Brush(Color.FromArgb(120, 27, 34, 45)),
-            BorderBrush = NoraWpfTheme.Brush(Color.FromArgb(120, 43, 52, 65)),
-            BorderThickness = new Thickness(1),
-            VerticalAlignment = VerticalAlignment.Center,
-            Child = new FlagIcon { Country = NoraDisplayRegion.Country(server.Name, server.Country), Width = 26, Height = 18, HorizontalAlignment = HorizontalAlignment.Center, VerticalAlignment = VerticalAlignment.Center }
-        };
-        header.Children.Add(flagHolder);
-
-        var text = new StackPanel { Margin = new Thickness(12, 0, 8, 0), VerticalAlignment = VerticalAlignment.Center };
-        text.Children.Add(EmojiAwareTextBlock(ServerDisplayName(server.Name, server.Country), new TextBlock
-        {
-            FontSize = 17,
-            FontWeight = FontWeights.Bold,
-            TextTrimming = TextTrimming.CharacterEllipsis
-        }));
-        var sub = new TextBlock
-        {
-            FontSize = 11.5,
-            Margin = new Thickness(0, 3, 0, 0),
-            TextTrimming = TextTrimming.CharacterEllipsis
-        };
-        sub.Inlines.Add(new System.Windows.Documents.Run($"{server.Host}:{server.Port}") { FontFamily = NoraWpfTheme.MonoFont, Foreground = NoraWpfTheme.MutedBrush });
-        sub.Inlines.Add(new System.Windows.Documents.Run($"   {users.Count} " + (users.Count == 1 ? "key" : "keys")) { Foreground = NoraWpfTheme.DimBrush });
-        if (onlineCount > 0)
-            sub.Inlines.Add(new System.Windows.Documents.Run($" · {onlineCount} online") { Foreground = NoraWpfTheme.GreenBrush });
-        text.Children.Add(sub);
-        Grid.SetColumn(text, 1);
-        header.Children.Add(text);
-
-        var pill = SmallPill("SELF-HOSTED");
-        pill.VerticalAlignment = VerticalAlignment.Center;
-        pill.Margin = new Thickness(0, 0, 8, 0);
-        Grid.SetColumn(pill, 2);
-        header.Children.Add(pill);
-
-        var chevron = new NoraIcon
-        {
-            Kind = NoraIconKind.ChevronRight,
-            Width = 18,
-            Height = 18,
-            Stroke = NoraWpfTheme.MutedBrush,
-            VerticalAlignment = VerticalAlignment.Center,
-            Margin = new Thickness(0, 0, 4, 0),
-            RenderTransformOrigin = new Point(0.5, 0.5),
-            RenderTransform = new RotateTransform(expanded ? 90 : 0)
-        };
-        Grid.SetColumn(chevron, 3);
-        header.Children.Add(chevron);
-        panel.Children.Add(header);
-
-        card.MouseLeftButtonUp += (_, _) =>
-        {
-            _selectedManagedServerPath = server.ProfilePath;
-            _expandedManagedServerPath = expanded ? "" : server.ProfilePath;
-            _showAddUser = false;
-            RenderPage(PageKind.Users);
-        };
-
-        if (!expanded)
-            return card;
-
-        MaybeRefreshManagedStats(server);
-
-        panel.Children.Add(new Border
-        {
-            Height = 1,
-            Background = NoraWpfTheme.Brush(Color.FromArgb(150, 43, 52, 65)),
-            Margin = new Thickness(-14, 13, -14, 0)
-        });
-
-        // Stats strip
-        var totalTraffic = users.Sum(x => x.UplinkBytes + x.DownlinkBytes);
-        var stats = new UniformGrid { Columns = 3, Margin = new Thickness(0, 12, -6, 2) };
-        stats.Children.Add(StatBlock("KEYS", users.Count.ToString(CultureInfo.InvariantCulture), NoraWpfTheme.TextBrush));
-        stats.Children.Add(StatBlock("ONLINE", onlineCount.ToString(CultureInfo.InvariantCulture), onlineCount > 0 ? NoraWpfTheme.GreenBrush : NoraWpfTheme.MutedBrush));
-        stats.Children.Add(StatBlock("TRAFFIC", FormatBytes(totalTraffic), NoraWpfTheme.TextBrush));
-        panel.Children.Add(stats);
-
-        var userHeader = new Grid { Margin = new Thickness(0, 12, 0, 4) };
-        userHeader.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
-        userHeader.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
-        var headerText = new StackPanel { VerticalAlignment = VerticalAlignment.Center };
-        headerText.Children.Add(new TextBlock
-        {
-            Text = "Access keys",
-            FontSize = 15,
-            FontWeight = FontWeights.SemiBold
-        });
-        headerText.Children.Add(new TextBlock
-        {
-            Text = "auto-refresh every 20 s",
-            FontSize = 10.5,
-            Foreground = NoraWpfTheme.DimBrush,
-            Margin = new Thickness(0, 2, 0, 0)
-        });
-        userHeader.Children.Add(headerText);
-
-        var addContent = new StackPanel { Orientation = Orientation.Horizontal };
-        addContent.Children.Add(new NoraIcon { Kind = NoraIconKind.Plus, Width = 14, Height = 14, Stroke = NoraWpfTheme.BgBrush, Weight = 2.4, Margin = new Thickness(0, 1, 6, 0), VerticalAlignment = VerticalAlignment.Center });
-        addContent.Children.Add(new TextBlock { Text = "Add user", FontSize = 13, FontWeight = FontWeights.Bold, Foreground = NoraWpfTheme.BgBrush, VerticalAlignment = VerticalAlignment.Center });
-        var add = new NoraFxButton(NoraWpfTheme.Orange, NoraWpfTheme.Orange2, 14, accent: true)
-        {
-            Content = addContent,
-            Width = 116,
-            Height = 38
-        };
-        add.Click += (_, e) =>
-        {
-            e.Handled = true;
-            _showAddUser = true;
-            RenderPage(PageKind.Users);
-        };
-        Grid.SetColumn(add, 1);
-        userHeader.Children.Add(add);
-        panel.Children.Add(userHeader);
-
-        if (users.Count == 0)
-        {
-            panel.Children.Add(new TextBlock
-            {
-                Text = "No extra keys yet - create the first one.",
-                FontSize = 12.5,
-                Foreground = NoraWpfTheme.MutedBrush,
-                Margin = new Thickness(2, 10, 0, 4)
-            });
-        }
-        var rowIndex = 0;
-        foreach (var user in users)
-            panel.Children.Add(UserRow(server, user, rowIndex++));
-
-        if (_showAddUser)
-            panel.Children.Add(AddUserForm(server));
-
-        panel.Children.Add(ManagedServerMaintenance(server));
-
-        if (!server.HasSshCredentials)
-        {
-            var warn = new Border
-            {
-                CornerRadius = new CornerRadius(12),
-                Background = NoraWpfTheme.Brush(Color.FromArgb(26, 255, 196, 84)),
-                BorderBrush = NoraWpfTheme.Brush(Color.FromArgb(70, 255, 196, 84)),
-                BorderThickness = new Thickness(1),
-                Padding = new Thickness(12, 10, 12, 10),
-                Margin = new Thickness(0, 12, 0, 0)
-            };
-            var warnRow = new Grid();
-            warnRow.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
-            warnRow.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
-            warnRow.Children.Add(new NoraIcon
-            {
-                Kind = NoraIconKind.Key,
-                Width = 16,
-                Height = 16,
-                Stroke = NoraWpfTheme.AmberBrush,
-                Margin = new Thickness(0, 1, 9, 0),
-                VerticalAlignment = VerticalAlignment.Top
-            });
-            var warnText = new TextBlock
-            {
-                Text = "SSH credentials are not stored for this server. Reinstall KRot from the + page to manage keys from the app.",
-                TextWrapping = TextWrapping.Wrap,
-                FontSize = 12,
-                Foreground = NoraWpfTheme.AmberBrush
-            };
-            Grid.SetColumn(warnText, 1);
-            warnRow.Children.Add(warnText);
-            warn.Child = warnRow;
-            panel.Children.Add(warn);
-        }
-
-        return card;
-    }
-
-    private UIElement ManagedServerMaintenance(ManagedServerInfo server)
-    {
-        var host = new Border
-        {
-            CornerRadius = new CornerRadius(14),
-            Background = NoraWpfTheme.Brush(Color.FromArgb(74, 12, 16, 23)),
-            BorderBrush = NoraWpfTheme.Brush(Color.FromArgb(70, 235, 82, 82)),
-            BorderThickness = new Thickness(1),
-            Margin = new Thickness(0, 13, 0, 0),
-            Padding = new Thickness(12, 10, 12, 10)
-        };
-
-        var grid = new Grid();
-        grid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
-        grid.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
-        host.Child = grid;
-
-        var text = new StackPanel { VerticalAlignment = VerticalAlignment.Center };
-        text.Children.Add(new TextBlock
-        {
-            Text = "Server maintenance",
-            FontSize = 13.5,
-            FontWeight = FontWeights.SemiBold,
-            Foreground = NoraWpfTheme.TextBrush
-        });
-        text.Children.Add(new TextBlock
-        {
-            Text = "Remove KRot core, service, and local management state.",
-            FontSize = 11,
-            Foreground = NoraWpfTheme.DimBrush,
-            TextWrapping = TextWrapping.Wrap,
-            Margin = new Thickness(0, 2, 12, 0)
-        });
-        grid.Children.Add(text);
-
-        var dangerContent = new StackPanel { Orientation = Orientation.Horizontal };
-        dangerContent.Children.Add(new NoraIcon
-        {
-            Kind = NoraIconKind.Trash,
-            Width = 14,
-            Height = 14,
-            Stroke = NoraWpfTheme.RedBrush,
-            Margin = new Thickness(0, 0, 6, 0),
-            VerticalAlignment = VerticalAlignment.Center
-        });
-        dangerContent.Children.Add(new TextBlock
-        {
-            Text = "Uninstall",
-            FontSize = 12.5,
-            FontWeight = FontWeights.Bold,
-            Foreground = NoraWpfTheme.RedBrush,
-            VerticalAlignment = VerticalAlignment.Center
-        });
-        var uninstall = new NoraFxButton(Color.FromArgb(12, 235, 82, 82), Color.FromArgb(38, 235, 82, 82), 13, accent: false, stroke: NoraWpfTheme.Brush(Color.FromArgb(78, 235, 82, 82)))
-        {
-            Content = dangerContent,
-            Width = 104,
-            Height = 34,
-            VerticalAlignment = VerticalAlignment.Center,
-            ToolTip = "Uninstall KRot from this VPS"
-        };
-        uninstall.Click += async (_, e) =>
-        {
-            e.Handled = true;
-            await UninstallManagedServerAsync(server);
-        };
-        Grid.SetColumn(uninstall, 1);
-        grid.Children.Add(uninstall);
-        return host;
-    }
-
-    private static UIElement StatBlock(string label, string value, Brush valueBrush)
-    {
-        var host = new Border
-        {
-            CornerRadius = new CornerRadius(12),
-            Background = NoraWpfTheme.Brush(Color.FromArgb(110, 12, 16, 23)),
-            BorderBrush = NoraWpfTheme.Brush(Color.FromArgb(110, 43, 52, 65)),
-            BorderThickness = new Thickness(1),
-            Padding = new Thickness(10, 8, 10, 8),
-            Margin = new Thickness(0, 0, 6, 0)
-        };
-        var stack = new StackPanel();
-        stack.Children.Add(new TextBlock
-        {
-            Text = label,
-            FontSize = 9.5,
-            FontWeight = FontWeights.Bold,
-            Foreground = NoraWpfTheme.DimBrush
-        });
-        stack.Children.Add(new TextBlock
-        {
-            Text = value,
-            FontSize = 15,
-            FontWeight = FontWeights.Bold,
-            Foreground = valueBrush,
-            Margin = new Thickness(0, 3, 0, 0),
-            TextTrimming = TextTrimming.CharacterEllipsis
-        });
-        host.Child = stack;
-        return host;
-    }
-
-    private static string RelativeTime(string value)
-    {
-        if (!DateTimeOffset.TryParse(value, CultureInfo.InvariantCulture, DateTimeStyles.AssumeUniversal, out var seen))
-            return "never seen";
-        var delta = DateTimeOffset.UtcNow - seen.ToUniversalTime();
-        if (delta < TimeSpan.FromSeconds(95))
-            return "just now";
-        if (delta < TimeSpan.FromMinutes(60))
-            return $"{(int)delta.TotalMinutes} min ago";
-        if (delta < TimeSpan.FromHours(24))
-            return $"{(int)delta.TotalHours} h ago";
-        return $"{(int)delta.TotalDays} d ago";
-    }
-
-    private UIElement UserRow(ManagedServerInfo server, NvpCredential user, int index)
-    {
-        var displayName = string.IsNullOrWhiteSpace(user.Name) ? user.Id : user.Name;
-        var online = IsRecentlyOnline(user.LastOnlineAt);
-
-        var baseBg = Color.FromArgb(0, 27, 34, 45);
-        var hoverBg = Color.FromArgb(150, 27, 34, 45);
-        var bg = new SolidColorBrush(baseBg);
-        var row = new Border
-        {
-            CornerRadius = new CornerRadius(13),
-            Padding = new Thickness(9, 7, 9, 7),
-            Margin = new Thickness(-4, 3, -4, 0),
-            Background = bg
-        };
-        row.MouseEnter += (_, _) => bg.BeginAnimation(SolidColorBrush.ColorProperty, ColorTo(hoverBg, 140));
-        row.MouseLeave += (_, _) => bg.BeginAnimation(SolidColorBrush.ColorProperty, ColorTo(baseBg, 220));
-
-        var grid = new Grid();
-        grid.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
-        grid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
-        grid.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
-        grid.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
-        grid.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
-        row.Child = grid;
-
-        // Avatar with online dot
-        var avatarHost = new Grid { Width = 38, Height = 36, VerticalAlignment = VerticalAlignment.Center };
-        avatarHost.Children.Add(new Border
-        {
-            Width = 34,
-            Height = 34,
-            CornerRadius = new CornerRadius(12),
-            HorizontalAlignment = HorizontalAlignment.Left,
-            Background = NoraWpfTheme.Brush(Color.FromArgb(online ? (byte)46 : (byte)26, 255, 156, 38)),
-            BorderBrush = NoraWpfTheme.Brush(Color.FromArgb(online ? (byte)120 : (byte)60, 255, 156, 38)),
-            BorderThickness = new Thickness(1),
-            Child = new TextBlock
-            {
-                Text = displayName.Length > 0 ? char.ToUpperInvariant(displayName[0]).ToString() : "?",
-                FontSize = 15,
-                FontWeight = FontWeights.Bold,
-                Foreground = online ? NoraWpfTheme.OrangeBrush : NoraWpfTheme.MutedBrush,
-                HorizontalAlignment = HorizontalAlignment.Center,
-                VerticalAlignment = VerticalAlignment.Center
-            }
-        });
-        if (online)
-        {
-            avatarHost.Children.Add(new Ellipse
-            {
-                Width = 10,
-                Height = 10,
-                Fill = NoraWpfTheme.GreenBrush,
-                Stroke = NoraWpfTheme.Brush(NoraWpfTheme.Card),
-                StrokeThickness = 2,
-                HorizontalAlignment = HorizontalAlignment.Left,
-                VerticalAlignment = VerticalAlignment.Bottom,
-                Margin = new Thickness(25, 0, 0, 0)
-            });
-        }
-        grid.Children.Add(avatarHost);
-
-        var info = new StackPanel { VerticalAlignment = VerticalAlignment.Center, Margin = new Thickness(9, 0, 8, 0) };
-        Grid.SetColumn(info, 1);
-        info.Children.Add(new TextBlock
-        {
-            Text = displayName,
-            FontSize = 13.5,
-            FontWeight = FontWeights.SemiBold,
-            TextTrimming = TextTrimming.CharacterEllipsis
-        });
-        var status = new TextBlock
-        {
-            Text = online ? "online now" : RelativeTime(user.LastOnlineAt),
-            FontSize = 11,
-            Foreground = online ? NoraWpfTheme.GreenBrush : NoraWpfTheme.DimBrush,
-            Margin = new Thickness(0, 2, 0, 0)
-        };
-        info.Children.Add(status);
-        grid.Children.Add(info);
-
-        var traffic = new TextBlock
-        {
-            Text = FormatBytes(user.UplinkBytes + user.DownlinkBytes),
-            FontSize = 12,
-            FontFamily = NoraWpfTheme.MonoFont,
-            Foreground = NoraWpfTheme.MutedBrush,
-            VerticalAlignment = VerticalAlignment.Center,
-            TextAlignment = TextAlignment.Right,
-            MinWidth = 62,
-            Margin = new Thickness(0, 0, 10, 0)
-        };
-        Grid.SetColumn(traffic, 2);
-        grid.Children.Add(traffic);
-
-        var rowKey = UserRowKey(server, user.Id);
-        _userStatusText[rowKey] = status;
-        _userTrafficText[rowKey] = traffic;
-
-        var copy = new NoraFxButton(Color.FromArgb(18, 255, 156, 38), Color.FromArgb(44, 255, 156, 38), 11, accent: false, stroke: NoraWpfTheme.Brush(Color.FromArgb(60, 255, 156, 38)))
-        {
-            Content = new NoraIcon { Kind = NoraIconKind.Copy, Width = 15, Height = 15, Stroke = NoraWpfTheme.OrangeBrush },
-            Width = 32,
-            Height = 32,
-            ToolTip = "Copy connection key",
-            VerticalAlignment = VerticalAlignment.Center
-        };
-        copy.Click += (_, e) =>
-        {
-            e.Handled = true;
-            CopyExistingUserKey(server, user.Id);
-        };
-        Grid.SetColumn(copy, 3);
-        grid.Children.Add(copy);
-
-        var del = new NoraFxButton(Color.FromArgb(16, 235, 82, 82), Color.FromArgb(42, 235, 82, 82), 11, accent: false, stroke: NoraWpfTheme.Brush(Color.FromArgb(56, 235, 82, 82)))
-        {
-            Content = new NoraIcon { Kind = NoraIconKind.Trash, Width = 15, Height = 15, Stroke = NoraWpfTheme.RedBrush },
-            Width = 32,
-            Height = 32,
-            Margin = new Thickness(6, 0, 0, 0),
-            ToolTip = "Revoke this key",
-            VerticalAlignment = VerticalAlignment.Center
-        };
-        del.Click += async (_, e) =>
-        {
-            e.Handled = true;
-            var confirm = WpfMessageBox.Show(
-                $"Delete user `{displayName}`?\n\nThis will disable the connection key on the server.",
-                "NORA VPN",
-                MessageBoxButton.YesNo,
-                MessageBoxImage.Warning);
-            if (confirm != MessageBoxResult.Yes)
-                return;
-            await DeleteManagedUserAsync(server, user.Id);
-        };
-        Grid.SetColumn(del, 4);
-        grid.Children.Add(del);
-
-        if (NoraWpfTheme.MotionEnabled && index < 12)
-        {
-            row.Opacity = 0;
-            var slide = new TranslateTransform(0, 8);
-            row.RenderTransform = slide;
-            row.Loaded += (_, _) =>
-            {
-                var delay = TimeSpan.FromMilliseconds(26 * index);
-                row.BeginAnimation(OpacityProperty, new DoubleAnimation(0, 1, TimeSpan.FromMilliseconds(190)) { BeginTime = delay });
-                slide.BeginAnimation(TranslateTransform.YProperty, new DoubleAnimation(0, TimeSpan.FromMilliseconds(240)) { BeginTime = delay, EasingFunction = new CubicEase { EasingMode = EasingMode.EaseOut } });
-            };
-        }
-        return row;
-    }
-
-    private UIElement AddUserForm(ManagedServerInfo server)
-    {
-        var form = new Border
-        {
-            CornerRadius = new CornerRadius(14),
-            Background = NoraWpfTheme.Brush(Color.FromArgb(140, 12, 16, 23)),
-            BorderBrush = NoraWpfTheme.Brush(Color.FromArgb(120, 255, 156, 38)),
-            BorderThickness = new Thickness(1),
-            Margin = new Thickness(0, 12, 0, 0),
-            Padding = new Thickness(14)
-        };
-        var panel = new StackPanel();
-        form.Child = panel;
-        var title = new StackPanel { Orientation = Orientation.Horizontal, Margin = new Thickness(0, 0, 0, 10) };
-        title.Children.Add(new NoraIcon { Kind = NoraIconKind.Key, Width = 15, Height = 15, Stroke = NoraWpfTheme.OrangeBrush, Margin = new Thickness(0, 1, 7, 0), VerticalAlignment = VerticalAlignment.Center });
-        title.Children.Add(new TextBlock { Text = "New access key", FontSize = 14.5, FontWeight = FontWeights.SemiBold, VerticalAlignment = VerticalAlignment.Center });
-        panel.Children.Add(title);
-        panel.Children.Add(Label("LOGIN"));
-        var login = Field("newuser");
-        panel.Children.Add(login);
-        panel.Children.Add(new TextBlock
-        {
-            Text = "The key is generated on the server and copied to your clipboard.",
-            FontSize = 11,
-            Foreground = NoraWpfTheme.DimBrush,
-            TextWrapping = TextWrapping.Wrap,
-            Margin = new Thickness(0, 2, 0, 10)
-        });
-        var actions = new Grid();
-        actions.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
-        actions.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(10) });
-        actions.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
-        var create = NoraButton("Create key", accent: true);
-        create.Height = 42;
-        var cancel = NoraButton("Cancel");
-        cancel.Height = 42;
-        create.Click += async (_, e) =>
-        {
-            e.Handled = true;
-            await CreateManagedUserAsync(server, login.Text);
-        };
-        cancel.Click += (_, e) =>
-        {
-            e.Handled = true;
-            _showAddUser = false;
-            RenderPage(PageKind.Users);
-        };
-        Grid.SetColumn(cancel, 2);
-        actions.Children.Add(create);
-        actions.Children.Add(cancel);
-        panel.Children.Add(actions);
-
-        if (NoraWpfTheme.MotionEnabled)
-        {
-            form.Opacity = 0;
-            var slide = new TranslateTransform(0, 10);
-            form.RenderTransform = slide;
-            form.Loaded += (_, _) =>
-            {
-                form.BeginAnimation(OpacityProperty, new DoubleAnimation(0, 1, TimeSpan.FromMilliseconds(200)));
-                slide.BeginAnimation(TranslateTransform.YProperty, new DoubleAnimation(0, TimeSpan.FromMilliseconds(260)) { EasingFunction = new CubicEase { EasingMode = EasingMode.EaseOut } });
-            };
-        }
-        return form;
-    }
-
 
     private enum LogTone { Info, Ok, Warn, Error, Core }
 
@@ -5898,11 +5225,7 @@ internal sealed partial class NoraWpfWindow : Window
         root.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto });
         root.RowDefinitions.Add(new RowDefinition { Height = new GridLength(1, GridUnitType.Star) });
 
-        var allLines = NoraProtectedDisplay.Redact(_logs.ToString())
-            .Split('\n', StringSplitOptions.RemoveEmptyEntries)
-            .Select(x => x.TrimEnd('\r'))
-            .ToList();
-        var lines = allLines.Count > 400 ? allLines.Skip(allLines.Count - 400).ToList() : allLines;
+        var lines = RecentLogLines().TakeLast(400).ToList();
         var errorCount = 0;
         var warnCount = 0;
 
@@ -5981,14 +5304,18 @@ internal sealed partial class NoraWpfWindow : Window
             Margin = new Thickness(0, 0, 8, 0),
             ToolTip = "Copy saved logs and the latest diagnostic report"
         };
-        copyBtn.Click += (_, _) =>
+        copyBtn.Click += async (_, _) =>
         {
             try
             {
-                WpfClipboard.SetText(SafeLogExportText());
+                var report = CurrentDiagnosticReport();
+                var text = _runLog is { } store
+                    ? await Task.Run(() => store.ReadAllSafeExport(report))
+                    : MemoryLogExport(report);
+                WpfClipboard.SetText(text);
                 ShowToast("Diagnostic report copied", "Send this report to support without exposing subscription keys.", ToastKind.Success);
             }
-            catch { }
+            catch { ShowToast("Copy unavailable", "Try exporting the journal to a file.", ToastKind.Error); }
         };
         actions.Children.Add(copyBtn);
 
@@ -6157,11 +5484,25 @@ internal sealed partial class NoraWpfWindow : Window
         return root;
     }
 
-    private string SafeLogExportText()
-        => _runLog?.ReadAllSafeExport(_latestDiagnosticReport) ??
-           $"NORA VPN {NoraApplicationIdentity.FullVersion}\n" + string.Join("\n",
-               ($"{_logs}\n{_latestDiagnosticReport}").Split(['\r', '\n'], StringSplitOptions.RemoveEmptyEntries)
-                   .Select(NoraLogStore.Sanitize));
+    private string CurrentDiagnosticReport()
+        => _latestDiagnosticAt >= DateTimeOffset.UtcNow - NoraLogStore.Retention ? _latestDiagnosticReport : "";
+
+    private IEnumerable<string> RecentLogLines()
+    {
+        var cutoff = DateTimeOffset.UtcNow - NoraLogStore.Retention;
+        foreach (var line in _logs.ToString().Split('\n', StringSplitOptions.RemoveEmptyEntries))
+        {
+            var end = line.IndexOf(']');
+            if (end > 10 && line[0] == '[' && DateTimeOffset.TryParse(line.AsSpan(1, end - 1),
+                    CultureInfo.InvariantCulture, DateTimeStyles.None, out var time) && time < cutoff)
+                continue;
+            yield return NoraProtectedDisplay.Redact(line.TrimEnd('\r'));
+        }
+    }
+
+    private string MemoryLogExport(string report)
+        => $"NORA VPN {NoraApplicationIdentity.FullVersion}\n" + string.Join("\n",
+            RecentLogLines().Concat(report.Split(['\r', '\n'], StringSplitOptions.RemoveEmptyEntries)).Select(NoraLogStore.Sanitize));
 
     private async Task ExportLogsAsync()
     {
@@ -6174,12 +5515,13 @@ internal sealed partial class NoraWpfWindow : Window
         if (dialog.ShowDialog(this) != true) return;
         try
         {
-            var report = _latestDiagnosticReport;
-            var fallback = _runLog is null ? SafeLogExportText() : "";
+            var destination = dialog.FileName;
+            var report = CurrentDiagnosticReport();
+            var fallback = _runLog is null ? MemoryLogExport(report) : "";
             var saved = await Task.Run(() =>
             {
-                if (_runLog is not null) return _runLog.TryExportTo(dialog.FileName, report);
-                NoraLogStore.WriteExportPayload(dialog.FileName, fallback, Path.GetExtension(dialog.FileName).Equals(".zip", StringComparison.OrdinalIgnoreCase));
+                if (_runLog is not null) return _runLog.TryExportTo(destination, report);
+                NoraLogStore.WriteExportPayload(destination, fallback, Path.GetExtension(destination).Equals(".zip", StringComparison.OrdinalIgnoreCase));
                 return true;
             });
             ShowToast(saved ? "Logs exported" : "Export unavailable",
@@ -6234,6 +5576,7 @@ internal sealed partial class NoraWpfWindow : Window
                 coreLog => CreateDiagnosticCore(target, coreLog),
                 cancellation.Token);
             _latestDiagnosticReport = result.Report;
+            _latestDiagnosticAt = DateTimeOffset.UtcNow;
             _diagnosticStatus = result.Cancelled
                 ? "Test cancelled"
                 : result.Success
@@ -6487,7 +5830,7 @@ internal sealed partial class NoraWpfWindow : Window
     {
         if (_discordModeTransitionInProgress && !fromDiscordModeTransition)
             return;
-        if (_core is NoraKrotSubscriptionCore && _state == TunnelState.Failed && !await DisconnectAsync())
+        if (HasManagedKrotCore && _state == TunnelState.Failed && !await DisconnectAsync())
             return;
         if (!fromDiscordModeTransition && _core is null && _state is TunnelState.Ready or TunnelState.Failed)
             ApplyPendingSubscriptionSelection();
@@ -6737,6 +6080,8 @@ internal sealed partial class NoraWpfWindow : Window
         throw lastFailure ?? new InvalidOperationException("No AUTO endpoint could be started.");
     }
 
+    private bool HasManagedKrotCore => _core is NoraKrotSubscriptionCore or NoraDiscordKrotCoreProcess;
+
     private void ArmBackendExitWatch()
     {
         var core = _core;
@@ -6749,7 +6094,7 @@ internal sealed partial class NoraWpfWindow : Window
                 if (_state != TunnelState.Connected || !ReferenceEquals(_core, core))
                     return;
                 _connectedFor.Stop();
-                if (core is NoraKrotSubscriptionCore { HoldingRoutes: true })
+                if (core is NoraKrotSubscriptionCore { HoldingRoutes: true } or NoraDiscordKrotCoreProcess { HoldingRoutes: true })
                 {
                     ApplyState(TunnelState.Failed);
                     ShowToast("KRot interrupted", "Tunnel traffic stays blocked. Press Disconnect to restore normal routing.", ToastKind.Error);
@@ -6766,7 +6111,7 @@ internal sealed partial class NoraWpfWindow : Window
     private async Task VerifyDataPlaneAsync(IVpnCoreProcess core, TimeSpan timeout, CancellationToken cancellationToken = default)
     {
         // Xray and AWG endpoints may relay through a different public egress IP.
-        // Only the self-hosted KRot profile guarantees endpoint IP == exit IP.
+        // KRot verifies the expected egress alongside the HTTPS probe.
         var expectedExit = core is NvpCoreProcess or NoraKrotSubscriptionCore ? CurrentServerInfo().Host : "";
         await NoraDataPlaneProbe.VerifyAsync(core, timeout, AppendLog, expectedExit, cancellationToken);
         if (core is XrayCoreProcess xray)
@@ -6864,7 +6209,17 @@ internal sealed partial class NoraWpfWindow : Window
             var accepted = _coreLogLimiter.Accept(line);
             if (!string.IsNullOrWhiteSpace(accepted))
                 AppendLog("[core] " + accepted);
-            var match = Regex.Match(line, @"traffic:\s+up_bps=(\d+)\s+down_bps=(\d+)");
+            if (_state == TunnelState.Disconnecting)
+            {
+                var totals = Regex.Match(line, @"Data-plane counters: tun->relay=\d+/(\d+)b relay->tun=\d+/(\d+)b");
+                if (totals.Success && long.TryParse(totals.Groups[1].Value, out var finalUp) &&
+                    long.TryParse(totals.Groups[2].Value, out var finalDown))
+                {
+                    _trafficUpBytes = Math.Max(_trafficUpBytes, finalUp);
+                    _trafficDownBytes = Math.Max(_trafficDownBytes, finalDown);
+                }
+            }
+            var match = Regex.Match(line, @"traffic:\s+up_bps=(\d+)\s+down_bps=(\d+)(?:\s+up_total=(\d+)\s+down_total=(\d+))?");
             if (!match.Success ||
                 !long.TryParse(match.Groups[1].Value, out var up) ||
                 !long.TryParse(match.Groups[2].Value, out var down))
@@ -6872,7 +6227,10 @@ internal sealed partial class NoraWpfWindow : Window
             var now = DateTimeOffset.UtcNow;
             var elapsed = _lastTrafficSample == default ? 0.25 : Math.Clamp((now - _lastTrafficSample).TotalSeconds, 0.1, 5.0);
             _lastTrafficSample = now;
-            RecordTrafficSample(up, down, elapsed);
+            if (long.TryParse(match.Groups[3].Value, out var sent) && long.TryParse(match.Groups[4].Value, out var received))
+                RecordTrafficSample(up, down, elapsed, sent, received);
+            else
+                RecordTrafficSample(up, down, elapsed);
         });
     }
 
@@ -6950,9 +6308,13 @@ internal sealed partial class NoraWpfWindow : Window
             // Do not turn traffic accumulated during sleep, debugger pauses or
             // an unusually slow adapter refresh into a giant catch-up spike.
             if (elapsed > 5)
+            {
+                RecordTrafficSample(0, 0, 0, (long)_trafficUpBytes + upDelta, (long)_trafficDownBytes + downDelta);
                 return;
+            }
             elapsed = Math.Max(0.2, elapsed);
-            RecordTrafficSample((long)(upDelta / elapsed), (long)(downDelta / elapsed), elapsed);
+            RecordTrafficSample((long)(upDelta / elapsed), (long)(downDelta / elapsed), elapsed,
+                (long)_trafficUpBytes + upDelta, (long)_trafficDownBytes + downDelta);
         }
         catch
         {
@@ -6990,13 +6352,15 @@ internal sealed partial class NoraWpfWindow : Window
         _lastInterfaceBytesReceived = -1;
     }
 
-    private void RecordTrafficSample(long up, long down, double elapsedSeconds)
+    private void RecordTrafficSample(long up, long down, double elapsedSeconds, long? sent = null, long? received = null)
     {
         _trafficLabel = $"↓ {FormatRate(down)}   ↑ {FormatRate(up)}";
         _trafficUpRate = Math.Max(0, up);
         _trafficDownRate = Math.Max(0, down);
-        _trafficUpBytes += Math.Max(0, up) * elapsedSeconds;
-        _trafficDownBytes += Math.Max(0, down) * elapsedSeconds;
+        _trafficUpBytes = sent.HasValue ? Math.Max(_trafficUpBytes, sent.Value) : _trafficUpBytes + Math.Max(0, up) * elapsedSeconds;
+        _trafficDownBytes = received.HasValue ? Math.Max(_trafficDownBytes, received.Value) : _trafficDownBytes + Math.Max(0, down) * elapsedSeconds;
+        if (_state == TunnelState.Connected && _trafficCaption is not null)
+            _trafficCaption.Text = TrafficCaption();
         if (_trafficHistory.Count >= 64)
             _trafficHistory.Dequeue();
         _trafficHistory.Enqueue((_trafficUpRate, _trafficDownRate));
@@ -7101,36 +6465,6 @@ internal sealed partial class NoraWpfWindow : Window
         catch (Exception ex)
         {
             ReportFailure(NoraOperation.ImportProfile, ex);
-        }
-    }
-
-    private async Task ShowInstallDialogAsync()
-    {
-        var dialog = new NoraInstallWindow { Owner = this };
-        if (dialog.ShowDialog() != true)
-            return;
-        var progress = new NoraProgressWindow("Installing KRot", $"Preparing {dialog.Settings.Host}:{dialog.Settings.Port}...") { Owner = this };
-        progress.Show();
-        await Dispatcher.InvokeAsync(() => { }, DispatcherPriority.Render);
-        try
-        {
-            var result = await NoraProvisioner.ProvisionAsync(dialog.Settings, line =>
-            {
-                AppendLog(line);
-                Dispatcher.Invoke(() => progress.SetStatus(line));
-            });
-            Dispatcher.Invoke(() => progress.SetStatus("Saving local self-hosted profile..."));
-            SaveManagedServer(result.ClientProfilePath, result.ServerProfilePath, dialog.Settings);
-            SetActiveProfile(result.ClientProfilePath);
-            AppendLog("Provisioned " + result.DisplayName);
-            progress.Close();
-            ShowToast("KRot installed", $"{result.DisplayName} is ready on {dialog.Settings.Host}:{dialog.Settings.Port}.", ToastKind.Success);
-            RenderPage(PageKind.Home);
-        }
-        catch (Exception ex)
-        {
-            progress.Close();
-            ReportFailure(NoraOperation.InstallServer, ex);
         }
     }
 
@@ -7361,7 +6695,13 @@ internal sealed partial class NoraWpfWindow : Window
         if (parentFull.StartsWith(dataProfilesRoot, StringComparison.OrdinalIgnoreCase) &&
             !parentFull.Equals(dataProfilesRoot, StringComparison.OrdinalIgnoreCase) &&
             Directory.Exists(parent))
-            Directory.Delete(parent, recursive: true);
+        {
+            // A legacy profile directory may also contain separate server records.
+            if (Path.GetFileName(full).Equals("client-profile.json", StringComparison.OrdinalIgnoreCase))
+                File.Delete(Path.Combine(parent, "connection.key"));
+            if (!Directory.EnumerateFileSystemEntries(parent).Any())
+                Directory.Delete(parent);
+        }
     }
 
     private ServerInfo CurrentServerInfo()
@@ -7385,7 +6725,8 @@ internal sealed partial class NoraWpfWindow : Window
         if (server is null)
             return new ServerInfo("KRot profile", "0.0.0.0", 443, "Netherlands", false, "KRot-T");
         var online = _state is TunnelState.Connected or TunnelState.Connecting || (_ping.TryGetValue(_activeProfilePath, out var p) && p.Online);
-        return new ServerInfo("Amsterdam VPS", server.Address, server.Port, CountryFor(server.Address), online, "KRot-T  •  Full tunnel");
+        var name = NoraProfileImporter.KrotDisplayName(_activeConfig);
+        return new ServerInfo(name, server.Address, server.Port, NoraSubscriptionStore.GuessCountry(name, server.Address), online, "KRot-T  •  Full tunnel");
     }
 
     private static ServerInfo? BuildLocationSnapshotServer(string state) => state switch
@@ -7418,8 +6759,7 @@ internal sealed partial class NoraWpfWindow : Window
         if (Directory.Exists(root))
         {
             foreach (var path in Directory.GetFiles(root, "client-profile.json", SearchOption.AllDirectories)
-                         .OrderByDescending(HasManagedMarker)
-                         .ThenByDescending(File.GetLastWriteTimeUtc))
+                         .OrderByDescending(File.GetLastWriteTimeUtc))
             {
                 if (TryYieldProfile(path, seen, endpoints, out var profile))
                     yield return profile;
@@ -7450,12 +6790,6 @@ internal sealed partial class NoraWpfWindow : Window
         }
     }
 
-    private static bool HasManagedMarker(string path)
-    {
-        var dir = Path.GetDirectoryName(path);
-        return !string.IsNullOrWhiteSpace(dir) && File.Exists(Path.Combine(dir, "managed-server.json"));
-    }
-
     private static bool TryYieldProfile(string path, HashSet<string> seenPaths, HashSet<string> seenEndpoints, out ProfileListItem profile)
     {
         profile = new ProfileListItem();
@@ -7475,6 +6809,18 @@ internal sealed partial class NoraWpfWindow : Window
     {
         var previousState = _state;
         _state = state;
+        if (previousState != state && !IsSnapshotRender())
+        {
+            if (state == TunnelState.Connected)
+            {
+                var server = CurrentServerInfo();
+                var protect = _activeSubscriptionServer is { } selected && NoraProtectedDisplay.IsProtected(selected);
+                _sessions.Begin(ServerDisplayName(server.Name, server.Country), protect);
+            }
+            else if (state is TunnelState.Ready or TunnelState.Failed &&
+                     previousState is TunnelState.Connected or TunnelState.Disconnecting)
+                FinishTrafficSession();
+        }
         if (_heroGrid is not null)
         {
             _heroGrid.Energy = HeroEnergyFor(state);
@@ -7492,7 +6838,7 @@ internal sealed partial class NoraWpfWindow : Window
                 TunnelState.Connecting => "Connecting",
                 TunnelState.Connected => "Connected",
                 TunnelState.Disconnecting => "Stopping",
-                TunnelState.Failed when _core is NoraKrotSubscriptionCore => "Disconnect",
+                TunnelState.Failed when HasManagedKrotCore => "Disconnect",
                 TunnelState.Failed => "Failed",
                 _ => "Connect"
             };
@@ -7523,11 +6869,18 @@ internal sealed partial class NoraWpfWindow : Window
         foreach (var graph in _graphs)
         {
             graph.Active = state == TunnelState.Connected;
-            graph.SetTraffic(_trafficUpRate, _trafficDownRate, (long)_trafficUpBytes, (long)_trafficDownBytes, _connectedFor.Elapsed);
+            if (_page == PageKind.Traffic && !graph.Active) graph.ResetSamples();
+            else graph.SetTraffic(_trafficUpRate, _trafficDownRate, (long)_trafficUpBytes, (long)_trafficDownBytes, _connectedFor.Elapsed);
             graph.InvalidateVisual();
         }
-        if (_page == PageKind.Settings && previousState != state)
-            RenderPage(PageKind.Settings);
+        if (previousState != state && _page is PageKind.Settings or PageKind.Traffic)
+            RenderPage(_page);
+    }
+
+    private void FinishTrafficSession()
+    {
+        if (!IsSnapshotRender())
+            _sessions.Complete(_connectedFor.Elapsed, (long)_trafficUpBytes, (long)_trafficDownBytes);
     }
 
     private void SeedDemoLogs()
@@ -7536,7 +6889,7 @@ internal sealed partial class NoraWpfWindow : Window
         var t = DateTime.Now.AddMinutes(-4);
         void Add(int seconds, string message) => _logs.AppendLine($"[{t.AddSeconds(seconds):HH:mm:ss}] {message}");
         Add(0, "NORA VPN started");
-        Add(1, "Loaded profile Amsterdam VPS");
+        Add(1, "Loaded KRot profile");
         Add(3, "Selected subscription server frankfurt.demo.test:443");
         Add(9, "Starting KRot backend");
         Add(10, "[core] wintun adapter NVP-1 created, index 34");
@@ -7548,7 +6901,7 @@ internal sealed partial class NoraWpfWindow : Window
         Add(64, "[core] traffic: up_bps=2420000 down_bps=6860000");
         Add(102, "Ping frankfurt.demo.test:443: 41 ms");
         Add(103, "Ping backup.demo.test:443: timeout");
-        Add(140, "Refresh users failed: SSH connection timed out after 15 s");
+        Add(140, "Subscription refresh timed out");
         Add(170, "Disconnecting");
         Add(172, "Core stopped");
         Add(200, "Connect failed: The TLS handshake was rejected by the server");
@@ -7563,7 +6916,7 @@ internal sealed partial class NoraWpfWindow : Window
             Dispatcher.Invoke(() => AppendLog(message));
             return;
         }
-        var line = $"[{DateTime.Now:HH:mm:ss}] {NoraLogStore.Sanitize(message)}";
+        var line = FormattableString.Invariant($"[{DateTimeOffset.UtcNow:O}] {NoraLogStore.Sanitize(message)}");
         _logs.AppendLine(line);
         TrimInMemoryLog();
         _runLog?.Append(message);
@@ -7750,442 +7103,6 @@ internal sealed partial class NoraWpfWindow : Window
             Dispatcher.Invoke(() => RenderPage(_page));
     }
 
-    private void ReloadUsers(ListBox users)
-    {
-        users.Items.Clear();
-        if (string.IsNullOrWhiteSpace(_activeProfilePath))
-            return;
-        var serverProfile = KRotUserAdmin.FindServerProfile(_activeProfilePath);
-        if (!File.Exists(serverProfile))
-            return;
-        try
-        {
-            var cfg = NvpConfig.Load(serverProfile);
-            foreach (var credential in cfg.Credentials.Where(x => x.Enabled))
-                users.Items.Add($"{credential.Id}  {credential.Name}  last={credential.LastOnlineAt} up={credential.UplinkBytes} down={credential.DownlinkBytes}");
-        }
-        catch { }
-    }
-
-    private IEnumerable<ManagedServerInfo> DiscoverManagedServers()
-    {
-        var seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
-        var roots = new List<string>();
-        var dataProfiles = Path.Combine(NoraAppState.DataRoot, "profiles");
-        if (Directory.Exists(dataProfiles))
-            roots.Add(dataProfiles);
-        var repoProfiles = Path.Combine(Directory.GetCurrentDirectory(), "profiles");
-        if (Directory.Exists(repoProfiles))
-            roots.Add(repoProfiles);
-        foreach (var candidate in new[]
-        {
-            Path.Combine(AppContext.BaseDirectory, "profiles"),
-            Path.GetFullPath(Path.Combine(AppContext.BaseDirectory, "..", "profiles")),
-            Path.GetFullPath(Path.Combine(AppContext.BaseDirectory, "..", "..", "profiles"))
-        })
-        {
-            if (Directory.Exists(candidate))
-                roots.Add(candidate);
-        }
-
-        foreach (var root in roots.Distinct(StringComparer.OrdinalIgnoreCase))
-        {
-            foreach (var clientProfile in Directory.GetFiles(root, "client-profile.json", SearchOption.AllDirectories))
-            {
-                if (!seen.Add(clientProfile))
-                    continue;
-                var dir = Path.GetDirectoryName(clientProfile) ?? "";
-                var serverProfile = Path.Combine(dir, "server-profile.json");
-                if (!File.Exists(serverProfile))
-                    continue;
-                ManagedServerMetadata? metadata = null;
-                var metadataPath = Path.Combine(dir, "managed-server.json");
-                try
-                {
-                    if (File.Exists(metadataPath))
-                        metadata = JsonSerializer.Deserialize<ManagedServerMetadata>(File.ReadAllText(metadataPath));
-                }
-                catch
-                {
-                }
-
-                ProfileListItem profile;
-                try { profile = ProfileListItem.From(clientProfile, _activeProfilePath); }
-                catch { continue; }
-                var secret = LoadManagedSecret(metadata, profile);
-                yield return new ManagedServerInfo(
-                    clientProfile,
-                    serverProfile,
-                    string.IsNullOrWhiteSpace(metadata?.DisplayName) ? profile.Name : metadata.DisplayName,
-                    string.IsNullOrWhiteSpace(metadata?.Host) ? secret.HostOr(profile.Host) : metadata.Host,
-                    metadata?.Port > 0 ? metadata.Port : profile.Port,
-                    string.IsNullOrWhiteSpace(metadata?.Country) ? profile.Country : metadata.Country,
-                    FirstNonEmpty(secret.SshUser, metadata?.SshUser, "root"),
-                    FirstNonEmpty(secret.SshPassword, metadata?.SshPassword, ""));
-            }
-        }
-    }
-
-    private static ManagedServerSecret LoadManagedSecret(ManagedServerMetadata? metadata, ProfileListItem profile)
-    {
-        try
-        {
-            var path = Path.Combine(NoraAppState.DataRoot, "managed-secrets.json");
-            if (!File.Exists(path))
-                return ManagedServerSecret.Empty;
-            var file = JsonSerializer.Deserialize<ManagedSecretsFile>(File.ReadAllText(path), new JsonSerializerOptions { PropertyNameCaseInsensitive = true }) ?? new ManagedSecretsFile();
-            var host = FirstNonEmpty(metadata?.Host, profile.Host, "");
-            return file.Servers.FirstOrDefault(x =>
-                string.Equals(x.Host, host, StringComparison.OrdinalIgnoreCase) ||
-                string.Equals(x.Host, profile.Host, StringComparison.OrdinalIgnoreCase)) ?? ManagedServerSecret.Empty;
-        }
-        catch
-        {
-            return ManagedServerSecret.Empty;
-        }
-    }
-
-    private static string FirstNonEmpty(params string?[] values)
-    {
-        foreach (var value in values)
-        {
-            if (!string.IsNullOrWhiteSpace(value))
-                return value.Trim();
-        }
-        return "";
-    }
-
-    private static IEnumerable<NvpCredential> LoadServerUsers(string serverProfilePath)
-    {
-        try
-        {
-            var cfg = NvpConfig.Load(serverProfilePath);
-            return cfg.Credentials
-                .Where(x => x.Enabled)
-                .Where(x => !string.Equals(x.Id, cfg.CredentialId, StringComparison.Ordinal))
-                .Where(x => !string.Equals(x.Name, "Primary", StringComparison.OrdinalIgnoreCase))
-                .ToList();
-        }
-        catch
-        {
-            return [];
-        }
-    }
-
-    private async Task CreateManagedUserAsync(ManagedServerInfo server, string login)
-    {
-        if (!server.HasSshCredentials)
-        {
-            ReportFailure(NoraOperation.CreateUser, new NoraAppException("NORA-USR-6001", "This server has no stored SSH credentials."));
-            return;
-        }
-        var progress = new NoraProgressWindow("Creating user", $"Creating `{login}` and restarting KRot on {server.Host}...") { Owner = this };
-        progress.Show();
-        try
-        {
-            var cfg = NvpConfig.Load(server.ProfilePath);
-            _generatedUserKey = await KRotUserAdmin.CreateUserAsync(server.ProfilePath, cfg, login, server.Host, server.SshUser, server.SshPassword, line =>
-            {
-                AppendLog(line);
-                Dispatcher.Invoke(() => progress.SetStatus(line));
-            });
-            WpfClipboard.SetText(_generatedUserKey);
-            _showAddUser = false;
-            progress.Close();
-            RenderPage(PageKind.Users);
-            new NoraKeyWindow("Connection key created", _generatedUserKey) { Owner = this }.ShowDialog();
-        }
-        catch (Exception ex)
-        {
-            progress.Close();
-            ReportFailure(NoraOperation.CreateUser, ex);
-        }
-    }
-
-    private async Task DeleteManagedUserAsync(ManagedServerInfo server, string credentialId)
-    {
-        if (!server.HasSshCredentials)
-        {
-            ReportFailure(NoraOperation.DeleteUser, new NoraAppException("NORA-USR-6001", "This server has no stored SSH credentials."));
-            return;
-        }
-        try
-        {
-            await KRotUserAdmin.DisableUserAsync(server.ProfilePath, credentialId, server.Host, server.SshUser, server.SshPassword, AppendLog);
-            RenderPage(PageKind.Users);
-        }
-        catch (Exception ex)
-        {
-            ReportFailure(NoraOperation.DeleteUser, ex);
-        }
-    }
-
-    private async Task UninstallManagedServerAsync(ManagedServerInfo server)
-    {
-        if (_state is TunnelState.Connecting or TunnelState.Disconnecting)
-        {
-            ShowToast("Action in progress", "Wait until the current tunnel operation finishes.", ToastKind.Info);
-            return;
-        }
-
-        if (!server.HasSshCredentials)
-        {
-            ReportFailure(NoraOperation.UninstallServer, new NoraAppException("NORA-VPS-5005", "This self-hosted server has no saved SSH credentials for uninstall."));
-            return;
-        }
-
-        var confirm = WpfMessageBox.Show(
-            $"Uninstall KRot from `{NoraProtectedDisplay.Redact(server.Name)}`?\n\nThis will stop and remove the KRot service on {server.Host}, remove /opt/nvp with all KRot users and keys, and delete this self-hosted server from NORA VPN.\n\nThis cannot be undone except by installing KRot again.",
-            "NORA VPN",
-            MessageBoxButton.YesNo,
-            MessageBoxImage.Warning);
-        if (confirm != MessageBoxResult.Yes)
-            return;
-
-        var progress = new NoraProgressWindow("Uninstalling KRot", $"Removing KRot from {server.Host}...") { Owner = this };
-        progress.Show();
-        try
-        {
-            var deletingActive = string.Equals(_activeProfilePath, server.ProfilePath, StringComparison.OrdinalIgnoreCase) &&
-                                 _activeSubscriptionServer is null;
-            if (deletingActive && _state == TunnelState.Connected && !await DisconnectAsync(NoraOperation.Disconnect))
-            {
-                progress.Close();
-                return;
-            }
-
-            await KRotUserAdmin.UninstallServerAsync(server.Host, server.SshUser, server.SshPassword, server.Port, line =>
-            {
-                AppendLog(line);
-                Dispatcher.Invoke(() => progress.SetStatus(line));
-            });
-
-            DeleteManagedServerLocalState(server);
-            _ping.Remove(server.ProfilePath);
-            _lastManagedRefresh.Remove(server.ProfilePath);
-            _refreshingManagedServers.Remove(server.ProfilePath);
-            if (string.Equals(_expandedManagedServerPath, server.ProfilePath, StringComparison.OrdinalIgnoreCase))
-                _expandedManagedServerPath = "";
-            if (string.Equals(_selectedManagedServerPath, server.ProfilePath, StringComparison.OrdinalIgnoreCase))
-                _selectedManagedServerPath = "";
-            if (deletingActive)
-                SelectFirstAvailableProfile();
-
-            progress.Close();
-            RenderPage(_page);
-            ShowToast("KRot uninstalled", $"{NoraProtectedDisplay.Redact(server.Name)} was removed from the VPS and local self-hosted list.", ToastKind.Success);
-        }
-        catch (Exception ex)
-        {
-            progress.Close();
-            ReportFailure(NoraOperation.UninstallServer, ex);
-        }
-    }
-
-    private void MaybeRefreshManagedStats(ManagedServerInfo server, bool force = false)
-    {
-        if (!server.HasSshCredentials || _refreshingManagedServers.Contains(server.ProfilePath))
-            return;
-        if (!force && _lastManagedRefresh.TryGetValue(server.ProfilePath, out var last) && DateTimeOffset.UtcNow - last < TimeSpan.FromSeconds(8))
-            return;
-        _ = RefreshManagedStatsAsync(server);
-    }
-
-    private async Task RefreshManagedStatsAsync(ManagedServerInfo server)
-    {
-        _refreshingManagedServers.Add(server.ProfilePath);
-        try
-        {
-            await KRotUserAdmin.DownloadServerProfileAsync(server.ServerProfilePath, server.Host, server.SshUser, server.SshPassword, AppendLog);
-            _lastManagedRefresh[server.ProfilePath] = DateTimeOffset.UtcNow;
-        }
-        catch (Exception ex)
-        {
-            ReportFailure(NoraOperation.RefreshUsers, ex);
-        }
-        finally
-        {
-            _refreshingManagedServers.Remove(server.ProfilePath);
-            if (_page == PageKind.Users)
-                Dispatcher.Invoke(() => UpdateVisibleUserRows(server));
-        }
-    }
-
-    private void UpdateVisibleUserRows(ManagedServerInfo server)
-    {
-        foreach (var user in LoadServerUsers(server.ServerProfilePath))
-        {
-            var key = UserRowKey(server, user.Id);
-            var online = IsRecentlyOnline(user.LastOnlineAt);
-            if (_userStatusText.TryGetValue(key, out var status))
-            {
-                status.Text = online ? "online now" : RelativeTime(user.LastOnlineAt);
-                status.Foreground = online ? NoraWpfTheme.GreenBrush : NoraWpfTheme.DimBrush;
-            }
-            if (_userTrafficText.TryGetValue(key, out var traffic))
-                traffic.Text = FormatBytes(user.UplinkBytes + user.DownlinkBytes);
-        }
-    }
-
-    private static string UserRowKey(ManagedServerInfo server, string credentialId) => server.ServerProfilePath + "|" + credentialId;
-
-    private void CopyExistingUserKey(ManagedServerInfo server, string credentialId)
-    {
-        try
-        {
-            var key = KRotUserAdmin.ExportConnectionKey(server.ProfilePath, credentialId);
-            WpfClipboard.SetText(key);
-            new NoraKeyWindow("Connection key copied", key) { Owner = this }.ShowDialog();
-        }
-        catch (Exception ex)
-        {
-            ReportFailure(NoraOperation.CopyKey, ex);
-        }
-    }
-
-    private static bool IsRecentlyOnline(string value)
-    {
-        if (!DateTimeOffset.TryParse(value, CultureInfo.InvariantCulture, DateTimeStyles.AssumeUniversal, out var seen))
-            return false;
-        return DateTimeOffset.UtcNow - seen.ToUniversalTime() < TimeSpan.FromSeconds(90);
-    }
-
-    private static void SaveManagedServer(string clientProfilePath, string serverProfilePath, NoraServerSettings settings)
-    {
-        var dir = Path.GetDirectoryName(clientProfilePath);
-        if (string.IsNullOrWhiteSpace(dir))
-            throw new InvalidOperationException("Cannot save self-hosted metadata: profile directory is missing.");
-        var metadata = new ManagedServerMetadata
-        {
-            DisplayName = string.IsNullOrWhiteSpace(settings.DisplayName) ? "KRot VPS" : settings.DisplayName,
-            Host = settings.Host,
-            Port = settings.Port,
-            Country = CountryFor(settings.Host),
-            SshUser = "",
-            SshPassword = "",
-            ServerProfilePath = serverProfilePath,
-            CreatedAt = DateTimeOffset.UtcNow.ToString("O")
-        };
-        File.WriteAllText(Path.Combine(dir, "managed-server.json"), JsonSerializer.Serialize(metadata, new JsonSerializerOptions { WriteIndented = true }));
-        SaveManagedSecret(settings.Host, settings.SshUser, settings.SshPassword);
-    }
-
-    private static void SaveManagedSecret(string host, string sshUser, string sshPassword)
-    {
-        if (string.IsNullOrWhiteSpace(host) || string.IsNullOrWhiteSpace(sshPassword))
-            return;
-        var path = Path.Combine(NoraAppState.DataRoot, "managed-secrets.json");
-        Directory.CreateDirectory(Path.GetDirectoryName(path)!);
-        ManagedSecretsFile file;
-        try
-        {
-            file = File.Exists(path)
-                ? JsonSerializer.Deserialize<ManagedSecretsFile>(File.ReadAllText(path), new JsonSerializerOptions { PropertyNameCaseInsensitive = true }) ?? new ManagedSecretsFile()
-                : new ManagedSecretsFile();
-        }
-        catch
-        {
-            file = new ManagedSecretsFile();
-        }
-
-        file.Servers.RemoveAll(x => string.Equals(x.Host, host, StringComparison.OrdinalIgnoreCase));
-        file.Servers.Add(new ManagedServerSecret { Host = host.Trim(), SshUser = string.IsNullOrWhiteSpace(sshUser) ? "root" : sshUser.Trim(), SshPassword = sshPassword });
-        File.WriteAllText(path, JsonSerializer.Serialize(file, new JsonSerializerOptions { WriteIndented = true }));
-    }
-
-    private static void RemoveManagedSecret(string host)
-    {
-        if (string.IsNullOrWhiteSpace(host))
-            return;
-        try
-        {
-            var path = Path.Combine(NoraAppState.DataRoot, "managed-secrets.json");
-            if (!File.Exists(path))
-                return;
-            var file = JsonSerializer.Deserialize<ManagedSecretsFile>(File.ReadAllText(path), new JsonSerializerOptions { PropertyNameCaseInsensitive = true }) ?? new ManagedSecretsFile();
-            file.Servers.RemoveAll(x => string.Equals(x.Host, host, StringComparison.OrdinalIgnoreCase));
-            if (file.Servers.Count == 0)
-                File.Delete(path);
-            else
-                File.WriteAllText(path, JsonSerializer.Serialize(file, new JsonSerializerOptions { WriteIndented = true }));
-        }
-        catch
-        {
-        }
-    }
-
-    private static void DeleteManagedServerLocalState(ManagedServerInfo server)
-    {
-        RemoveManagedSecret(server.Host);
-        foreach (var portable in new[]
-        {
-            Path.Combine(AppContext.BaseDirectory, "client-profile.json"),
-            Path.Combine(Directory.GetCurrentDirectory(), "client-profile.json")
-        })
-        {
-            DeleteIfSameKRotProfile(portable, server.Host, server.Port);
-        }
-
-        var profile = Path.GetFullPath(server.ProfilePath);
-        var dir = Path.GetDirectoryName(profile);
-        if (string.IsNullOrWhiteSpace(dir) || !Directory.Exists(dir))
-            return;
-
-        var managedMarker = Path.Combine(dir, "managed-server.json");
-        var dataProfilesRoot = Path.GetFullPath(Path.Combine(NoraAppState.DataRoot, "profiles"))
-            .TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar) + Path.DirectorySeparatorChar;
-        var dirFull = Path.GetFullPath(dir).TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar) + Path.DirectorySeparatorChar;
-        var canRemoveWholeFolder = File.Exists(managedMarker) &&
-                                   dirFull.StartsWith(dataProfilesRoot, StringComparison.OrdinalIgnoreCase) &&
-                                   !dirFull.Equals(dataProfilesRoot, StringComparison.OrdinalIgnoreCase);
-        if (canRemoveWholeFolder)
-        {
-            Directory.Delete(dir, recursive: true);
-            return;
-        }
-
-        foreach (var path in new[]
-        {
-            profile,
-            Path.GetFullPath(server.ServerProfilePath),
-            managedMarker,
-            Path.Combine(dir, "connection.key")
-        })
-        {
-            try
-            {
-                if (File.Exists(path))
-                    File.Delete(path);
-            }
-            catch
-            {
-            }
-        }
-
-        foreach (var keyPath in Directory.GetFiles(dir, "*.connection.key", SearchOption.TopDirectoryOnly))
-        {
-            try { File.Delete(keyPath); } catch { }
-        }
-    }
-
-    private static void DeleteIfSameKRotProfile(string path, string host, int port)
-    {
-        try
-        {
-            if (!File.Exists(path))
-                return;
-            var cfg = NvpConfig.Load(path);
-            var server = cfg.Servers.FirstOrDefault();
-            if (server is null)
-                return;
-            if (string.Equals(server.Address, host, StringComparison.OrdinalIgnoreCase) && server.Port == port)
-                File.Delete(path);
-        }
-        catch
-        {
-        }
-    }
-
     private static ScrollViewer ScrollPage(UIElement child) => new()
     {
         Content = child,
@@ -8277,33 +7194,6 @@ internal sealed partial class NoraWpfWindow : Window
         Child = new TextBlock { Text = text, Foreground = NoraWpfTheme.MutedBrush, TextWrapping = TextWrapping.Wrap }
     };
 
-    private static TextBlock Label(string text) => new()
-    {
-        Text = text,
-        Foreground = NoraWpfTheme.MutedBrush,
-        FontSize = 12,
-        FontWeight = FontWeights.SemiBold,
-        Margin = new Thickness(0, 0, 0, 5)
-    };
-
-    private static TextBox Field(string text) => new()
-    {
-        Text = text,
-        Height = 38,
-        Background = NoraWpfTheme.Brush(NoraWpfTheme.Card2),
-        Foreground = NoraWpfTheme.TextBrush,
-        BorderBrush = NoraWpfTheme.StrokeBrush,
-        CaretBrush = NoraWpfTheme.OrangeBrush,
-        Padding = new Thickness(12, 9, 12, 0),
-        Margin = new Thickness(0, 0, 0, 8)
-    };
-
-    private static void AddField(Panel panel, string label, Control input)
-    {
-        panel.Children.Add(Label(label));
-        panel.Children.Add(input);
-    }
-
     private static UIElement StatusLine(string text, bool ok, Thickness? margin = null)
     {
         var row = new StackPanel { Orientation = Orientation.Horizontal, Margin = margin ?? new Thickness(0) };
@@ -8338,26 +7228,6 @@ internal sealed partial class NoraWpfWindow : Window
         });
         return row;
     }
-
-    private static Border SmallPill(string text) => new()
-    {
-        CornerRadius = new CornerRadius(14),
-        Padding = new Thickness(9, 4, 9, 4),
-        BorderBrush = NoraWpfTheme.OrangeBrush,
-        BorderThickness = new Thickness(1),
-        Background = NoraWpfTheme.Brush(Color.FromArgb(24, 255, 156, 38)),
-        HorizontalAlignment = HorizontalAlignment.Right,
-        VerticalAlignment = VerticalAlignment.Top,
-        Margin = new Thickness(0, 2, 0, 0),
-        Child = new TextBlock
-        {
-            Text = text,
-            FontSize = 10,
-            Foreground = NoraWpfTheme.OrangeBrush,
-            FontWeight = FontWeights.SemiBold,
-            TextAlignment = TextAlignment.Center
-        }
-    };
 
     private static NoraFxButton IconActionButton(NoraIconKind kind, string tooltip, bool danger = false)
     {
@@ -8416,8 +7286,6 @@ internal sealed partial class NoraWpfWindow : Window
         return bytes + " B";
     }
 
-    private static string CountryFor(string host) => "Netherlands";
-
     private sealed record ServerInfo(string Name, string Host, int Port, string Country, bool Online, string Protocol);
     private sealed record ActiveSelectionSnapshot(
         string ProfilePath,
@@ -8425,37 +7293,6 @@ internal sealed partial class NoraWpfWindow : Window
         NoraSubscriptionServer? SubscriptionServer,
         string ExternalProtocol,
         bool ShowActiveEndpoint);
-    private sealed record ManagedServerInfo(string ProfilePath, string ServerProfilePath, string Name, string Host, int Port, string Country, string SshUser, string SshPassword)
-    {
-        public bool HasSshCredentials => !string.IsNullOrWhiteSpace(SshUser) && !string.IsNullOrWhiteSpace(SshPassword);
-    }
-
-    private sealed class ManagedServerMetadata
-    {
-        public string DisplayName { get; set; } = "";
-        public string Host { get; set; } = "";
-        public int Port { get; set; }
-        public string Country { get; set; } = "";
-        public string SshUser { get; set; } = "";
-        public string SshPassword { get; set; } = "";
-        public string ServerProfilePath { get; set; } = "";
-        public string CreatedAt { get; set; } = "";
-    }
-
-    private sealed class ManagedSecretsFile
-    {
-        public List<ManagedServerSecret> Servers { get; set; } = [];
-    }
-
-    private sealed class ManagedServerSecret
-    {
-        public static ManagedServerSecret Empty { get; } = new();
-        public string Host { get; set; } = "";
-        public string SshUser { get; set; } = "";
-        public string SshPassword { get; set; } = "";
-        public string HostOr(string fallback) => string.IsNullOrWhiteSpace(Host) ? fallback : Host;
-    }
-
     private sealed record PingStatus(bool Online, string Text, bool IsLatency = true, string Detail = "")
     {
         public static PingStatus Unknown { get; } = new(false, "check");
@@ -8506,13 +7343,14 @@ internal sealed partial class NoraWpfWindow : Window
             {
                 var cfg = NvpConfig.Load(path);
                 var server = cfg.Servers.FirstOrDefault();
+                var name = NoraProfileImporter.KrotDisplayName(cfg);
                 return new ProfileListItem
                 {
                     Path = path,
-                    Name = string.Equals(path, activePath, StringComparison.OrdinalIgnoreCase) ? "Active KRot VPS" : "KRot VPS",
+                    Name = name,
                     Host = server?.Address ?? "0.0.0.0",
                     Port = server?.Port ?? 443,
-                    Country = CountryFor(server?.Address ?? "")
+                    Country = NoraSubscriptionStore.GuessCountry(name, server?.Address ?? "")
                 };
             }
             catch
@@ -9943,7 +8781,7 @@ internal sealed class NoraWelcomeLine : FrameworkElement
 
 internal enum NoraIconKind
 {
-    Home, Globe, ServerRack, Plus, Users, Terminal, Radar, Copy, Trash, ChevronRight, Shield,
+    Home, Globe, ServerRack, Plus, Users, Traffic, History, Terminal, Radar, Copy, Trash, ChevronRight, Shield,
     Bolt, Key, Import, Sliders, Settings, Clock, Deploy, Pin, Refresh, Power, Broom, Subscription,
     Pencil, Check, ChevronUp, ChevronDown, Eye
 }
@@ -10077,6 +8915,15 @@ internal sealed class NoraIcon : FrameworkElement
                 }
                 rightUser.Freeze();
                 dc.DrawGeometry(null, pen, rightUser);
+                break;
+            case NoraIconKind.Traffic:
+                Poly(pen, false, 3, 4, 3, 20, 21, 20);
+                Poly(pen, false, 6, 14.5, 10.5, 10, 14.3, 13, 21, 5.5);
+                break;
+            case NoraIconKind.History:
+                ArcSeg(12.4, 12.4, 8.2, -155, 316, pen);
+                Poly(pen, false, 3.6, 5.4, 3.6, 10, 8.2, 10);
+                Poly(pen, false, 12.4, 8.1, 12.4, 12.4, 15.6, 14.7);
                 break;
             case NoraIconKind.Terminal:
                 dc.DrawRoundedRectangle(null, pen, new Rect(P(3.6, 5), new Size(16.8 * u, 14 * u)), 2.4 * u, 2.4 * u);
@@ -10279,90 +9126,6 @@ internal sealed class NoraSpinner : FrameworkElement
 }
 
 // Shared building blocks for the dialog windows so they match the shell design.
-internal static class NoraFormUi
-{
-    public static Border FieldShell(Control input)
-    {
-        input.Background = Brushes.Transparent;
-        input.Foreground = NoraWpfTheme.TextBrush;
-        input.BorderThickness = new Thickness(0);
-        input.Padding = new Thickness(12, 9, 12, 9);
-        input.FontSize = 13.5;
-        input.VerticalContentAlignment = VerticalAlignment.Center;
-        if (input is TextBox tb)
-        {
-            tb.CaretBrush = NoraWpfTheme.OrangeBrush;
-            tb.SelectionBrush = NoraWpfTheme.Brush(Color.FromArgb(90, 255, 156, 38));
-        }
-        if (input is PasswordBox pb)
-        {
-            pb.CaretBrush = NoraWpfTheme.OrangeBrush;
-            pb.SelectionBrush = NoraWpfTheme.Brush(Color.FromArgb(90, 255, 156, 38));
-        }
-        var borderBrush = new SolidColorBrush(NoraWpfTheme.Stroke);
-        var shell = new Border
-        {
-            CornerRadius = new CornerRadius(11),
-            Background = NoraWpfTheme.Brush(Color.FromArgb(200, 12, 16, 23)),
-            BorderBrush = borderBrush,
-            BorderThickness = new Thickness(1),
-            Child = input
-        };
-        input.GotKeyboardFocus += (_, _) => borderBrush.BeginAnimation(SolidColorBrush.ColorProperty,
-            new ColorAnimation(Color.FromArgb(190, 255, 156, 38), TimeSpan.FromMilliseconds(170)) { EasingFunction = new CubicEase { EasingMode = EasingMode.EaseOut } });
-        input.LostKeyboardFocus += (_, _) => borderBrush.BeginAnimation(SolidColorBrush.ColorProperty,
-            new ColorAnimation(NoraWpfTheme.Stroke, TimeSpan.FromMilliseconds(260)) { EasingFunction = new CubicEase { EasingMode = EasingMode.EaseOut } });
-        return shell;
-    }
-
-    public static UIElement SectionHeader(NoraIconKind icon, string title)
-    {
-        var row = new StackPanel { Orientation = Orientation.Horizontal, Margin = new Thickness(0, 18, 0, 6) };
-        row.Children.Add(new NoraIcon
-        {
-            Kind = icon,
-            Width = 15,
-            Height = 15,
-            Stroke = NoraWpfTheme.OrangeBrush,
-            Margin = new Thickness(0, 1, 8, 0),
-            VerticalAlignment = VerticalAlignment.Center
-        });
-        row.Children.Add(new TextBlock
-        {
-            Text = title,
-            FontSize = 11.5,
-            FontWeight = FontWeights.Bold,
-            Foreground = NoraWpfTheme.Brush(Color.FromRgb(196, 152, 96)),
-            VerticalAlignment = VerticalAlignment.Center
-        });
-        return row;
-    }
-
-    public static void AddField(Panel panel, string label, string helper, Control input)
-    {
-        panel.Children.Add(new TextBlock
-        {
-            Text = label,
-            Foreground = NoraWpfTheme.MutedBrush,
-            FontSize = 12,
-            FontWeight = FontWeights.SemiBold,
-            Margin = new Thickness(2, 8, 0, 4)
-        });
-        panel.Children.Add(FieldShell(input));
-        if (!string.IsNullOrWhiteSpace(helper))
-        {
-            panel.Children.Add(new TextBlock
-            {
-                Text = helper,
-                Foreground = NoraWpfTheme.DimBrush,
-                FontSize = 11,
-                TextWrapping = TextWrapping.Wrap,
-                Margin = new Thickness(2, 4, 0, 0)
-            });
-        }
-    }
-}
-
 internal sealed class NoraTrayNoticeWindow : Window
 {
     private bool _dontShowAgain;
@@ -10647,117 +9410,6 @@ internal sealed class NoraProgressWindow : Window
     }
 }
 
-internal sealed class NoraKeyWindow : Window
-{
-    public NoraKeyWindow(string title, string key)
-    {
-        Title = "NORA VPN";
-        Width = 620;
-        Height = 520;
-        ResizeMode = ResizeMode.NoResize;
-        WindowStartupLocation = WindowStartupLocation.CenterOwner;
-        Background = NoraWpfTheme.BgBrush;
-        Foreground = NoraWpfTheme.TextBrush;
-        FontFamily = NoraWpfTheme.UiFont;
-
-        var root = new Grid { Margin = new Thickness(24) };
-        Content = root;
-        root.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto });
-        root.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto });
-        root.RowDefinitions.Add(new RowDefinition { Height = new GridLength(1, GridUnitType.Star) });
-        root.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto });
-
-        var titleRow = new StackPanel { Orientation = Orientation.Horizontal };
-        titleRow.Children.Add(new Border
-        {
-            Width = 42,
-            Height = 42,
-            CornerRadius = new CornerRadius(14),
-            Background = NoraWpfTheme.Brush(Color.FromArgb(34, 255, 156, 38)),
-            BorderBrush = NoraWpfTheme.Brush(Color.FromArgb(90, 255, 156, 38)),
-            BorderThickness = new Thickness(1),
-            Margin = new Thickness(0, 0, 14, 0),
-            VerticalAlignment = VerticalAlignment.Center,
-            Child = new NoraIcon { Kind = NoraIconKind.Key, Width = 21, Height = 21, Stroke = NoraWpfTheme.OrangeBrush }
-        });
-        titleRow.Children.Add(new TextBlock { Text = title, FontSize = 26, FontWeight = FontWeights.Bold, VerticalAlignment = VerticalAlignment.Center });
-        root.Children.Add(titleRow);
-
-        var helper = new TextBlock
-        {
-            Text = "Paste this key into NORA VPN on another device. It is already in your clipboard.",
-            FontSize = 13,
-            Foreground = NoraWpfTheme.MutedBrush,
-            TextWrapping = TextWrapping.Wrap,
-            Margin = new Thickness(0, 10, 0, 14)
-        };
-        Grid.SetRow(helper, 1);
-        root.Children.Add(helper);
-
-        var boxHost = new Border
-        {
-            CornerRadius = new CornerRadius(14),
-            Background = NoraWpfTheme.Brush(Color.FromArgb(216, 10, 13, 19)),
-            BorderBrush = NoraWpfTheme.StrokeBrush,
-            BorderThickness = new Thickness(1)
-        };
-        var box = new TextBox
-        {
-            Text = key,
-            IsReadOnly = true,
-            AcceptsReturn = true,
-            TextWrapping = TextWrapping.Wrap,
-            VerticalScrollBarVisibility = ScrollBarVisibility.Auto,
-            Background = Brushes.Transparent,
-            Foreground = NoraWpfTheme.Brush(Color.FromRgb(214, 222, 235)),
-            BorderThickness = new Thickness(0),
-            SelectionBrush = NoraWpfTheme.Brush(Color.FromArgb(90, 255, 156, 38)),
-            Padding = new Thickness(14),
-            FontFamily = NoraWpfTheme.MonoFont,
-            FontSize = 12
-        };
-        boxHost.Child = box;
-        Grid.SetRow(boxHost, 2);
-        root.Children.Add(boxHost);
-
-        var buttons = new Grid { Margin = new Thickness(0, 16, 0, 0) };
-        buttons.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
-        buttons.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(12) });
-        buttons.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
-
-        var copyText = new TextBlock { Text = "Copy key", FontSize = 14, FontWeight = FontWeights.Bold, Foreground = NoraWpfTheme.BgBrush, VerticalAlignment = VerticalAlignment.Center };
-        var copyContent = new StackPanel { Orientation = Orientation.Horizontal, HorizontalAlignment = HorizontalAlignment.Center };
-        copyContent.Children.Add(new NoraIcon { Kind = NoraIconKind.Copy, Width = 16, Height = 16, Stroke = NoraWpfTheme.BgBrush, Weight = 2.0, Margin = new Thickness(0, 1, 8, 0), VerticalAlignment = VerticalAlignment.Center });
-        copyContent.Children.Add(copyText);
-        var copy = new NoraFxButton(NoraWpfTheme.Orange, NoraWpfTheme.Orange2, 15, accent: true) { Content = copyContent, Height = 46 };
-        var copyResetTimer = new DispatcherTimer { Interval = TimeSpan.FromSeconds(1.4) };
-        copyResetTimer.Tick += (_, _) =>
-        {
-            copyResetTimer.Stop();
-            copyText.Text = "Copy key";
-        };
-        copy.Click += (_, _) =>
-        {
-            try { WpfClipboard.SetText(key); } catch { }
-            copyText.Text = "Copied";
-            copyResetTimer.Stop();
-            copyResetTimer.Start();
-        };
-
-        var close = new NoraFxButton(NoraWpfTheme.Card2, Color.FromRgb(31, 38, 49), 15, accent: false)
-        {
-            Content = new TextBlock { Text = "Close", FontSize = 14, FontWeight = FontWeights.Bold, Foreground = NoraWpfTheme.TextBrush },
-            Height = 46
-        };
-        close.Click += (_, _) => Close();
-        Grid.SetColumn(close, 2);
-        buttons.Children.Add(copy);
-        buttons.Children.Add(close);
-        Grid.SetRow(buttons, 3);
-        root.Children.Add(buttons);
-    }
-}
-
 internal sealed class FlagIcon : FrameworkElement
 {
     public string Country { get; set; } = "Netherlands";
@@ -10919,111 +9571,4 @@ internal sealed class FlagIcon : FrameworkElement
         return map;
     }
 }
-
-internal sealed class NoraInstallWindow : Window
-{
-    private readonly TextBox _name = new() { Text = "My VPS" };
-    private readonly TextBox _host = new();
-    private readonly TextBox _port = new() { Text = "443" };
-    private readonly TextBox _sshUser = new() { Text = "root" };
-    private readonly PasswordBox _password = new();
-    private readonly TextBox _tls = new();
-    private readonly TextBox _cover = new();
-
-    public NoraServerSettings Settings { get; private set; } = new();
-
-    public NoraInstallWindow()
-    {
-        Title = "Install KRot";
-        Width = 470;
-        Height = 906;
-        ResizeMode = ResizeMode.NoResize;
-        WindowStartupLocation = WindowStartupLocation.CenterOwner;
-        Background = NoraWpfTheme.BgBrush;
-        Foreground = NoraWpfTheme.TextBrush;
-        FontFamily = NoraWpfTheme.UiFont;
-
-        var panel = new StackPanel { Margin = new Thickness(24, 22, 24, 22) };
-        var scroll = new ScrollViewer { Content = panel, VerticalScrollBarVisibility = ScrollBarVisibility.Hidden };
-        Content = scroll;
-
-        var titleRow = new StackPanel { Orientation = Orientation.Horizontal };
-        titleRow.Children.Add(new Border
-        {
-            Width = 44,
-            Height = 44,
-            CornerRadius = new CornerRadius(14),
-            Background = NoraWpfTheme.Brush(Color.FromArgb(34, 255, 156, 38)),
-            BorderBrush = NoraWpfTheme.Brush(Color.FromArgb(90, 255, 156, 38)),
-            BorderThickness = new Thickness(1),
-            Margin = new Thickness(0, 0, 14, 0),
-            VerticalAlignment = VerticalAlignment.Center,
-            Child = new NoraIcon { Kind = NoraIconKind.Deploy, Width = 22, Height = 22, Stroke = NoraWpfTheme.OrangeBrush }
-        });
-        var titleText = new StackPanel { VerticalAlignment = VerticalAlignment.Center };
-        titleText.Children.Add(new TextBlock { Text = "Install KRot", FontSize = 27, FontWeight = FontWeights.Bold });
-        titleText.Children.Add(new TextBlock
-        {
-            Text = "Turn a fresh VPS into your private VPN node.",
-            FontSize = 12.5,
-            Foreground = NoraWpfTheme.MutedBrush,
-            Margin = new Thickness(0, 3, 0, 0)
-        });
-        titleRow.Children.Add(titleText);
-        panel.Children.Add(titleRow);
-
-        panel.Children.Add(NoraFormUi.SectionHeader(NoraIconKind.Globe, "SERVER"));
-        NoraFormUi.AddField(panel, "Name", "Display name inside NORA VPN.", _name);
-        NoraFormUi.AddField(panel, "Server IP", "Public VPS IP or DNS name, e.g. vpn.example.net.", _host);
-        NoraFormUi.AddField(panel, "Port", "KRot listen port. 443 blends in best with HTTPS.", _port);
-
-        panel.Children.Add(NoraFormUi.SectionHeader(NoraIconKind.Key, "SSH ACCESS"));
-        NoraFormUi.AddField(panel, "SSH user", "Account used to install and restart the service. Usually root.", _sshUser);
-        NoraFormUi.AddField(panel, "SSH password", "Used for provisioning; stored locally for user management.", _password);
-
-        panel.Children.Add(NoraFormUi.SectionHeader(NoraIconKind.Shield, "ADVANCED (OPTIONAL)"));
-        NoraFormUi.AddField(panel, "TLS name", "Domain pointed at this VPS. Empty = <ip>.sslip.io.", _tls);
-        NoraFormUi.AddField(panel, "Cover host", "HTTPS cover hostname. Empty = same as TLS name.", _cover);
-
-        var buttons = new Grid { Margin = new Thickness(0, 22, 0, 0) };
-        buttons.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
-        buttons.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(10) });
-        buttons.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
-        var cancel = new NoraFxButton(NoraWpfTheme.Card2, Color.FromRgb(31, 38, 49), 15, accent: false)
-        {
-            Content = new TextBlock { Text = "Cancel", FontSize = 14, FontWeight = FontWeights.Bold, Foreground = NoraWpfTheme.TextBrush },
-            Height = 46
-        };
-        cancel.Click += (_, _) => Close();
-        var installContent = new StackPanel { Orientation = Orientation.Horizontal, HorizontalAlignment = HorizontalAlignment.Center };
-        installContent.Children.Add(new NoraIcon { Kind = NoraIconKind.Deploy, Width = 16, Height = 16, Stroke = NoraWpfTheme.BgBrush, Weight = 2.0, Margin = new Thickness(0, 1, 8, 0), VerticalAlignment = VerticalAlignment.Center });
-        installContent.Children.Add(new TextBlock { Text = "Install", FontSize = 14, FontWeight = FontWeights.Bold, Foreground = NoraWpfTheme.BgBrush, VerticalAlignment = VerticalAlignment.Center });
-        var install = new NoraFxButton(NoraWpfTheme.Orange, NoraWpfTheme.Orange2, 15, accent: true)
-        {
-            Content = installContent,
-            Height = 46
-        };
-        install.Click += (_, _) =>
-        {
-            Settings = new NoraServerSettings
-            {
-                DisplayName = _name.Text.Trim(),
-                Host = _host.Text.Trim(),
-                Port = int.TryParse(_port.Text, out var p) ? p : 443,
-                SshUser = _sshUser.Text.Trim(),
-                SshPassword = _password.Password,
-                TlsName = _tls.Text.Trim(),
-                CoverHost = _cover.Text.Trim(),
-                ProvisionRemote = true
-            };
-            DialogResult = true;
-            Close();
-        };
-        Grid.SetColumn(install, 2);
-        buttons.Children.Add(cancel);
-        buttons.Children.Add(install);
-        panel.Children.Add(buttons);
-    }
-}
-
 #endif
